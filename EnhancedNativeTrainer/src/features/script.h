@@ -6,6 +6,8 @@ http://dev-c.com
 It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Rob Pridham and fellow contributors 2015
+
+Modified 2026-12-01: Added Stats Editor menu declaration.
 */
 
 #pragma once
@@ -156,6 +158,8 @@ bool maxwantedlevel_menu();
 bool process_ragdoll_menu();
 
 bool process_player_life_menu();
+
+bool process_stats_editor_menu();
 
 void update_features();
 

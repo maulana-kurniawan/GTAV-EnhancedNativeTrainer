@@ -7,8 +7,8 @@ It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Rob Pridham and fellow contributors 2015
 
-Modified 2026-12-01: Added No Recoil unload cleanup in ScriptTidyUp(), and
-updated default activation hotkey note to F5.
+Modified 2026-12-01: Added Player Stats Editor submenu, No Recoil unload
+cleanup in ScriptTidyUp(), and updated default activation hotkey note to F5.
 */
 
 /*
@@ -43,13 +43,19 @@ updated default activation hotkey note to F5.
 #include "../ui_support/file_dialog.h"
 #include "../ui_support/menu_functions.h"
 #include "../common/toggle_feature.h"
+#include <array>
 #include <set>
+#include <sstream>
 #include <iostream>
 #include <vector>
 #include <psapi.h>
 #include <ctime>
 #include "../io/controller.h"
 #include "../rage_thread/rage_thread.h"
+
+static void update_stats_editor_overrides(BOOL bPlayerExists, Player player, Ped playerPed);
+static bool should_suppress_stats_controller_restart();
+static void reset_stats_editor_overrides();
 
 #pragma warning(disable : 4244 4305) // double <-> float conversions
 
@@ -1451,13 +1457,15 @@ void update_features(){
 		featurePlayerStatsUpdated = true;
 	}
 
-	if (featurePlayerStatsUpdated == true && !SCRIPT::HAS_SCRIPT_LOADED("stats_controller")) {
+	if (featurePlayerStatsUpdated == true && !SCRIPT::HAS_SCRIPT_LOADED("stats_controller") && !should_suppress_stats_controller_restart()) {
 		while (!SCRIPT::HAS_SCRIPT_LOADED("stats_controller")) {
 			SCRIPT::REQUEST_SCRIPT("stats_controller");
 			BUILTIN::WAIT(0);
 		}
 		BUILTIN::START_NEW_SCRIPT("stats_controller", 1424);
 	}
+
+	update_stats_editor_overrides(bPlayerExists, player, playerPed);
 	//////////////////////////////////////////////////////////////////////////////////////////////////
 
 	///// <--- PRISON BREAK /////
@@ -1948,6 +1956,1018 @@ bool process_player_life_menu(){
 	return draw_generic_menu<int>(menuItems, &playerDataMenuIndex, caption, onconfirm_playerData_menu, NULL, NULL);
 }
 
+namespace
+{
+	constexpr rage::scrNativeHash kStatSetIntNativeHash = 0xB3271D7AB655B441;
+
+	struct PlayerStatDef
+	{
+		const char* trKey;
+		const char* caption;
+		const char* suffix;
+		bool alsoSetSpecialCharge;
+	};
+
+	constexpr PlayerStatDef PLAYER_STAT_DEFS[] = {
+		{ "StatsEditor.SpecialAbility", "Special Ability", "SPECIAL_ABILITY_UNLOCKED", true },
+		{ "StatsEditor.Stamina",        "Stamina",         "STAMINA",                  false },
+		{ "StatsEditor.Shooting",       "Shooting",        "SHOOTING_ABILITY",         false },
+		{ "StatsEditor.Strength",       "Strength",        "STRENGTH",                 false },
+		{ "StatsEditor.Stealth",        "Stealth",         "STEALTH_ABILITY",          false },
+		{ "StatsEditor.Flying",         "Flying",          "FLYING_ABILITY",           false },
+		{ "StatsEditor.Driving",        "Driving",         "WHEELIE_ABILITY",          false },
+		{ "StatsEditor.LungCapacity",   "Lung Capacity",   "LUNG_CAPACITY",            false },
+	};
+	constexpr int PLAYER_STAT_COUNT = static_cast<int>(sizeof(PLAYER_STAT_DEFS) / sizeof(PLAYER_STAT_DEFS[0]));
+	constexpr int STAT_IDX_SPECIAL  = 0;
+	constexpr int STAT_IDX_STAMINA  = 1;
+	constexpr int STAT_IDX_SHOOTING = 2;
+	constexpr int STAT_IDX_STRENGTH = 3;
+	constexpr int STAT_IDX_STEALTH  = 4;
+	constexpr int STAT_IDX_FLYING   = 5;
+	constexpr int STAT_IDX_DRIVING  = 6;
+	constexpr int STAT_IDX_LUNG     = 7;
+
+	// Starting base stats from GTA V's stats_controller.ysc / selector.ysc (func_55)
+	// Order: Special, Stamina, Shooting, Strength, Stealth, Flying, Driving, Lung
+	constexpr int kCharacterBaseStats[3][PLAYER_STAT_COUNT] = {
+		{ 0, 47, 79, 21, 81, 31, 54, 22 }, // Michael (SP0)
+		{ 0, 51, 24, 49, 21, 19, 71, 46 }, // Franklin (SP1)
+		{ 0, 23, 69, 79, 49, 82, 31, 28 }, // Trevor (SP2)
+	};
+
+	struct CharacterSourceStatHashes
+	{
+		Hash distRunning;
+		Hash timeSwimming;
+		Hash timeDrivingBicycle;
+		Hash unarmedHits;
+		Hash timeUnderwater;
+		Hash numberNearMiss;
+		Hash timeDrivingPlane;
+		Hash timeDrivingHeli;
+		Hash planeLandings;
+		Hash hitsMission;
+		Hash hitsPedsVehicles;
+		Hash distWalkStealth;
+		Hash killsStealth;
+	};
+
+	constexpr CharacterSourceStatHashes kCharacterSourceStats[3] = {
+		{
+			RAGE_JOAAT("SP0_DIST_RUNNING"),
+			RAGE_JOAAT("SP0_TIME_SWIMMING"),
+			RAGE_JOAAT("SP0_TIME_DRIVING_BICYCLE"),
+			RAGE_JOAAT("SP0_UNARMED_HITS"),
+			RAGE_JOAAT("SP0_TIME_UNDERWATER"),
+			RAGE_JOAAT("SP0_NUMBER_NEAR_MISS"),
+			RAGE_JOAAT("SP0_TIME_DRIVING_PLANE"),
+			RAGE_JOAAT("SP0_TIME_DRIVING_HELI"),
+			RAGE_JOAAT("SP0_PLANE_LANDINGS"),
+			RAGE_JOAAT("SP0_HITS_MISSION"),
+			RAGE_JOAAT("SP0_HITS_PEDS_VEHICLES"),
+			RAGE_JOAAT("SP0_DIST_WALK_ST"),
+			RAGE_JOAAT("SP0_KILLS_STEALTH"),
+		},
+		{
+			RAGE_JOAAT("SP1_DIST_RUNNING"),
+			RAGE_JOAAT("SP1_TIME_SWIMMING"),
+			RAGE_JOAAT("SP1_TIME_DRIVING_BICYCLE"),
+			RAGE_JOAAT("SP1_UNARMED_HITS"),
+			RAGE_JOAAT("SP1_TIME_UNDERWATER"),
+			RAGE_JOAAT("SP1_NUMBER_NEAR_MISS"),
+			RAGE_JOAAT("SP1_TIME_DRIVING_PLANE"),
+			RAGE_JOAAT("SP1_TIME_DRIVING_HELI"),
+			RAGE_JOAAT("SP1_PLANE_LANDINGS"),
+			RAGE_JOAAT("SP1_HITS_MISSION"),
+			RAGE_JOAAT("SP1_HITS_PEDS_VEHICLES"),
+			RAGE_JOAAT("SP1_DIST_WALK_ST"),
+			RAGE_JOAAT("SP1_KILLS_STEALTH"),
+		},
+		{
+			RAGE_JOAAT("SP2_DIST_RUNNING"),
+			RAGE_JOAAT("SP2_TIME_SWIMMING"),
+			RAGE_JOAAT("SP2_TIME_DRIVING_BICYCLE"),
+			RAGE_JOAAT("SP2_UNARMED_HITS"),
+			RAGE_JOAAT("SP2_TIME_UNDERWATER"),
+			RAGE_JOAAT("SP2_NUMBER_NEAR_MISS"),
+			RAGE_JOAAT("SP2_TIME_DRIVING_PLANE"),
+			RAGE_JOAAT("SP2_TIME_DRIVING_HELI"),
+			RAGE_JOAAT("SP2_PLANE_LANDINGS"),
+			RAGE_JOAAT("SP2_HITS_MISSION"),
+			RAGE_JOAAT("SP2_HITS_PEDS_VEHICLES"),
+			RAGE_JOAAT("SP2_DIST_WALK_ST"),
+			RAGE_JOAAT("SP2_KILLS_STEALTH"),
+		},
+	};
+
+	constexpr Hash kCharacterStatHashes[3][PLAYER_STAT_COUNT] = {
+		{
+			RAGE_JOAAT("SP0_SPECIAL_ABILITY_UNLOCKED"),
+			RAGE_JOAAT("SP0_STAMINA"),
+			RAGE_JOAAT("SP0_SHOOTING_ABILITY"),
+			RAGE_JOAAT("SP0_STRENGTH"),
+			RAGE_JOAAT("SP0_STEALTH_ABILITY"),
+			RAGE_JOAAT("SP0_FLYING_ABILITY"),
+			RAGE_JOAAT("SP0_WHEELIE_ABILITY"),
+			RAGE_JOAAT("SP0_LUNG_CAPACITY"),
+		},
+		{
+			RAGE_JOAAT("SP1_SPECIAL_ABILITY_UNLOCKED"),
+			RAGE_JOAAT("SP1_STAMINA"),
+			RAGE_JOAAT("SP1_SHOOTING_ABILITY"),
+			RAGE_JOAAT("SP1_STRENGTH"),
+			RAGE_JOAAT("SP1_STEALTH_ABILITY"),
+			RAGE_JOAAT("SP1_FLYING_ABILITY"),
+			RAGE_JOAAT("SP1_WHEELIE_ABILITY"),
+			RAGE_JOAAT("SP1_LUNG_CAPACITY"),
+		},
+		{
+			RAGE_JOAAT("SP2_SPECIAL_ABILITY_UNLOCKED"),
+			RAGE_JOAAT("SP2_STAMINA"),
+			RAGE_JOAAT("SP2_SHOOTING_ABILITY"),
+			RAGE_JOAAT("SP2_STRENGTH"),
+			RAGE_JOAAT("SP2_STEALTH_ABILITY"),
+			RAGE_JOAAT("SP2_FLYING_ABILITY"),
+			RAGE_JOAAT("SP2_WHEELIE_ABILITY"),
+			RAGE_JOAAT("SP2_LUNG_CAPACITY"),
+		},
+	};
+
+	constexpr Hash kCharacterSpecialChargeHashes[3] = {
+		RAGE_JOAAT("SP0_SPECIAL_ABILITY"),
+		RAGE_JOAAT("SP1_SPECIAL_ABILITY"),
+		RAGE_JOAAT("SP2_SPECIAL_ABILITY"),
+	};
+
+	constexpr Option<int> STATS_EDITOR_LEVEL_OPTIONS[] = {
+		{ "0%", 0 },   { "5%", 5 },   { "10%", 10 }, { "15%", 15 }, { "20%", 20 },
+		{ "25%", 25 }, { "30%", 30 }, { "35%", 35 }, { "40%", 40 }, { "45%", 45 },
+		{ "50%", 50 }, { "55%", 55 }, { "60%", 60 }, { "65%", 65 }, { "70%", 70 },
+		{ "75%", 75 }, { "80%", 80 }, { "85%", 85 }, { "90%", 90 }, { "95%", 95 },
+		{ "100%", 100 }
+	};
+	const std::vector<std::string> STATS_EDITOR_LEVEL_CAPTIONS = captionsOf(STATS_EDITOR_LEVEL_OPTIONS);
+	const std::vector<int> STATS_EDITOR_LEVEL_VALUES = valuesOf(STATS_EDITOR_LEVEL_OPTIONS);
+
+	const std::vector<std::string> STATS_EDITOR_CHARACTER_CAPTIONS{
+		"Current Character", "Michael", "Franklin", "Trevor"
+	};
+	const char* const STATS_CHARACTER_NAMES[3] = { "Michael", "Franklin", "Trevor" };
+
+	enum StatsEditorAction
+	{
+		STATS_ACTION_MAX_ALL = 100,
+		STATS_ACTION_MAX_ALL_CHARS = 101,
+		STATS_ACTION_RESET_ALL = 102,
+		STATS_ACTION_MAX_SINGLE = 103,
+		STATS_ACTION_EDIT_INDIVIDUAL = 104
+	};
+
+	// Per-character/per-stat overrides set via Stats Editor (-1 = untouched).
+	// Needed because GTA V's built-in stats_controller.ysc recomputes SP0..SP2 ability
+	// stats every ~2s from activity counters and overwrites direct STAT_SET_INT changes.
+	int g_statsEditorOverride[3][PLAYER_STAT_COUNT] = {
+		{ -1, -1, -1, -1, -1, -1, -1, -1 },
+		{ -1, -1, -1, -1, -1, -1, -1, -1 },
+		{ -1, -1, -1, -1, -1, -1, -1, -1 }
+	};
+	bool g_statsEditorHasAnyOverride = false;
+	bool g_statsControllerHookAttempted = false;
+	bool g_statsControllerHookActive = false;
+	bool g_loggedFirstStatWrite = false;
+	int g_statsEditorLastActiveChar = -1;
+	ULONGLONG g_statsEditorLastEnforceTick = 0;
+
+	int statsEditorMenuIndex = 0;
+	int statsEditorSingleMenuIndex = 0;
+	int statsEditorIndividualMenuIndex = 0;
+	int statsEditorCharacterIndex = 0;
+	bool requireRefreshOfStatsEditor = false;
+	bool requireRefreshOfMaxSingleStat = false;
+
+	// Single-page list item where Left/Right adjusts the value immediately (no Enter-lock step).
+	class DirectSelectFromListMenuItem : public SelectFromListMenuItem
+	{
+	public:
+		using SelectFromListMenuItem::SelectFromListMenuItem;
+
+		std::function<void(DirectSelectFromListMenuItem*)> onConfirmAction;
+
+		bool isAbsorbingLeftAndRightEvents() override
+		{
+			return true;
+		}
+
+		bool onConfirm() override
+		{
+			if (onConfirmAction)
+			{
+				onConfirmAction(this);
+			}
+			return true;
+		}
+	};
+
+	bool find_overridden_stat_value(Hash statHash, int* outValue)
+	{
+		if (!g_statsEditorHasAnyOverride)
+			return false;
+
+		for (int c = 0; c < 3; c++)
+		{
+			for (int s = 0; s < PLAYER_STAT_COUNT; s++)
+			{
+				if (g_statsEditorOverride[c][s] >= 0 && kCharacterStatHashes[c][s] == statHash)
+				{
+					if (outValue) *outValue = g_statsEditorOverride[c][s];
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	void Detour_StatsController_STAT_SET_INT(rage::scrNativeCallContext* ctx)
+	{
+		const Hash statHash = ctx->GetArg<Hash>(0);
+		const int newValue = ctx->GetArg<int>(1);
+		int overrideVal = -1;
+		if (find_overridden_stat_value(statHash, &overrideVal) && newValue != overrideVal)
+		{
+			// Drop stats_controller overwrites that disagree with the user's edited value
+			// (e.g. when lowering below a character's starting base stat), while allowing
+			// matching updates through so native stat notifications & func_77 stay in sync.
+			ctx->SetReturnValue<BOOL>(TRUE);
+			return;
+		}
+
+		if (auto original = ENT::ScriptNativeHook::GetOriginal(kStatSetIntNativeHash))
+		{
+			original(ctx);
+		}
+	}
+
+	void ensure_stats_controller_hooked()
+	{
+		if (g_statsControllerHookAttempted)
+			return;
+		g_statsControllerHookAttempted = true;
+
+		ENT::ScriptNativeHook::HookScript(RAGE_JOAAT("stats_controller"), kStatSetIntNativeHash, Detour_StatsController_STAT_SET_INT);
+		g_statsControllerHookActive = (ENT::ScriptNativeHook::GetOriginal(kStatSetIntNativeHash) != nullptr);
+
+		std::ostringstream ss;
+		ss << "[StatsEditor] stats_controller STAT_SET_INT hook: " << (g_statsControllerHookActive ? "active" : "unavailable (fallback active)");
+		write_text_to_log_file(ss.str());
+	}
+
+	Hash get_sp_character_model_hash(int charIndex)
+	{
+		if (charIndex == 1) return PLAYER_ONE;
+		if (charIndex == 2) return PLAYER_TWO;
+		return PLAYER_ZERO;
+	}
+
+	int resolve_active_sp_character_index()
+	{
+		Ped playerPed = PLAYER::PLAYER_PED_ID();
+		if (ENTITY::DOES_ENTITY_EXIST(playerPed))
+		{
+			Hash model = ENTITY::GET_ENTITY_MODEL(playerPed);
+			if (model == PLAYER_ZERO) return 0;
+			if (model == PLAYER_ONE)  return 1;
+			if (model == PLAYER_TWO)  return 2;
+
+			int pedType = PED::GET_PED_TYPE(playerPed);
+			if (pedType == 0) return 0;
+			if (pedType == 1) return 1;
+			if (pedType == 2 || pedType == 3) return 2;
+		}
+		return 0;
+	}
+
+	int get_selected_stats_character_index()
+	{
+		if (statsEditorCharacterIndex >= 1 && statsEditorCharacterIndex <= 3)
+			return statsEditorCharacterIndex - 1;
+		return resolve_active_sp_character_index();
+	}
+
+	int clamp_stat_value(int value)
+	{
+		if (value < 0) return 0;
+		if (value > 100) return 100;
+		return value;
+	}
+
+	int stat_value_to_slider_index(int value)
+	{
+		int clamped = clamp_stat_value(value);
+		int idx = (clamped + 2) / 5;
+		int maxIdx = static_cast<int>(STATS_EDITOR_LEVEL_VALUES.size()) - 1;
+		if (idx < 0) return 0;
+		if (idx > maxIdx) return maxIdx;
+		return idx;
+	}
+
+	void apply_active_character_stat_effects(int charIndex, int statIndex, int clamped)
+	{
+		if (charIndex != resolve_active_sp_character_index())
+			return;
+
+		Player player = PLAYER::PLAYER_ID();
+		if (statIndex == STAT_IDX_STRENGTH)
+		{
+			// Exact formula from stats_controller.ysc func_77 (case 2)
+			const float meleeMod = 0.8f + (0.4f * (static_cast<float>(clamped) / 100.0f));
+			PLAYER::SET_PLAYER_MELEE_WEAPON_DAMAGE_MODIFIER(player, meleeMod, TRUE);
+		}
+		else if (statIndex == STAT_IDX_STEALTH)
+		{
+			// Exact formula from stats_controller.ysc func_77 (case 7)
+			const float stealthFactor = 1.0f - (static_cast<float>(clamped) / 100.0f);
+			PLAYER::SET_PLAYER_NOISE_MULTIPLIER(player, stealthFactor);
+			PLAYER::SET_PLAYER_SNEAKING_NOISE_MULTIPLIER(player, stealthFactor);
+			PLAYER::SET_PLAYER_STEALTH_PERCEPTION_MODIFIER(player, stealthFactor);
+		}
+	}
+
+	int read_character_stat_value(int charIndex, int statIndex)
+	{
+		if (charIndex < 0 || charIndex > 2 || statIndex < 0 || statIndex >= PLAYER_STAT_COUNT)
+			return 0;
+
+		int val = 0;
+		STATS::STAT_GET_INT(kCharacterStatHashes[charIndex][statIndex], &val, -1);
+		return clamp_stat_value(val);
+	}
+
+	int get_time_stat_seconds(Hash statHash)
+	{
+		int total = 0;
+		total += STATS::STAT_GET_NUMBER_OF_DAYS(statHash) * 86400;
+		total += STATS::STAT_GET_NUMBER_OF_HOURS(statHash) * 3600;
+		total += STATS::STAT_GET_NUMBER_OF_MINUTES(statHash) * 60;
+		total += STATS::STAT_GET_NUMBER_OF_SECONDS(statHash);
+		return total;
+	}
+
+	int get_time_stat_minutes(Hash statHash)
+	{
+		int total = 0;
+		total += STATS::STAT_GET_NUMBER_OF_DAYS(statHash) * 1440;
+		total += STATS::STAT_GET_NUMBER_OF_HOURS(statHash) * 60;
+		total += STATS::STAT_GET_NUMBER_OF_MINUTES(statHash);
+		return total;
+	}
+
+	void set_time_stat_seconds(Hash statHash, int targetSecs)
+	{
+		if (targetSecs < 0)
+			targetSecs = 0;
+
+		const std::uint64_t targetMs = static_cast<std::uint64_t>(targetSecs) * 1000ULL;
+
+		// Primary: 64-bit masked write (works cleanly for u64 time stats on both Legacy & Enhanced).
+		STATS::STAT_SET_MASKED_INT(statHash, static_cast<int>(targetMs & 0xFFFFu), 0, 16, TRUE);
+		STATS::STAT_SET_MASKED_INT(statHash, static_cast<int>((targetMs >> 16) & 0xFFFFu), 16, 16, TRUE);
+		STATS::STAT_SET_MASKED_INT(statHash, static_cast<int>((targetMs >> 32) & 0xFFFFu), 32, 16, TRUE);
+		STATS::STAT_SET_MASKED_INT(statHash, static_cast<int>((targetMs >> 48) & 0xFFFFu), 48, 16, TRUE);
+
+		int after = get_time_stat_seconds(statHash);
+		if (std::abs(after - targetSecs) <= 2)
+			return;
+
+		// Fallback 1: direct 32-bit ms write (safe up to ~24 days).
+		if (targetMs <= 0x7FFFFFFFULL)
+		{
+			STATS::STAT_SET_INT(statHash, static_cast<int>(targetMs), TRUE);
+			after = get_time_stat_seconds(statHash);
+			if (std::abs(after - targetSecs) <= 2)
+				return;
+		}
+
+		// Fallback 2: STAT_INCREMENT when raising a u64 time stat.
+		if (after < targetSecs)
+		{
+			const int missingSecs = targetSecs - after;
+			STATS::STAT_INCREMENT(statHash, static_cast<float>(missingSecs) * 1000.0f);
+		}
+	}
+
+	// Updates the underlying SP0..SP2 source activity stats read directly by BOTH
+	// selector.ysc (Alt Character-Switch Wheel, func_82) AND stats_controller.ysc (func_60).
+	// Without updating these source stats, the Alt wheel bars never change and
+	// stats_controller constantly recalculates the old ability values.
+	void write_ability_source_stats(int charIndex, int statIndex, int target, int curStat)
+	{
+		const CharacterSourceStatHashes& src = kCharacterSourceStats[charIndex];
+		const int base = kCharacterBaseStats[charIndex][statIndex];
+
+		switch (statIndex)
+		{
+			case STAT_IDX_STAMINA:
+			{
+				// (DIST_RUNNING - baseline) / 175.0f + mins(TIME_SWIMMING) + mins(TIME_DRIVING_BICYCLE) + base
+				float curDist = 0.0f;
+				STATS::STAT_GET_FLOAT(src.distRunning, &curDist, -1);
+				if (target >= 100)
+				{
+					float newDist = (curDist > 20000.0f) ? curDist : 20000.0f;
+					if (curStat < 100)
+					{
+						float needed = curDist + static_cast<float>(100 - curStat + 10) * 175.0f;
+						if (needed > newDist) newDist = needed;
+					}
+					STATS::STAT_SET_FLOAT(src.distRunning, newDist, TRUE);
+				}
+				else if (target <= base)
+				{
+					STATS::STAT_SET_FLOAT(src.distRunning, 0.0f, TRUE);
+					set_time_stat_seconds(src.timeSwimming, 0);
+					set_time_stat_seconds(src.timeDrivingBicycle, 0);
+				}
+				else
+				{
+					float newDist = 0.0f;
+					if (curStat < 100)
+					{
+						newDist = curDist + static_cast<float>(target - curStat) * 175.0f + (target > curStat ? 17.5f : 0.0f);
+					}
+					else
+					{
+						int swimBikeMins = get_time_stat_minutes(src.timeSwimming) + get_time_stat_minutes(src.timeDrivingBicycle);
+						int neededPts = target - base - swimBikeMins;
+						if (neededPts < 0)
+						{
+							set_time_stat_seconds(src.timeSwimming, 0);
+							set_time_stat_seconds(src.timeDrivingBicycle, 0);
+							neededPts = target - base;
+						}
+						newDist = static_cast<float>(neededPts) * 175.0f + 17.5f;
+					}
+					if (newDist < 0.0f) newDist = 0.0f;
+					STATS::STAT_SET_FLOAT(src.distRunning, newDist, TRUE);
+				}
+				break;
+			}
+
+			case STAT_IDX_STRENGTH:
+			{
+				// (UNARMED_HITS - baseline) / 20.0f + base
+				int curHits = 0;
+				STATS::STAT_GET_INT(src.unarmedHits, &curHits, -1);
+				int newHits = 0;
+				if (target >= 100)
+				{
+					newHits = (curHits > 2500) ? curHits : 2500;
+					if (curStat < 100)
+					{
+						int needed = curHits + (100 - curStat + 10) * 20;
+						if (needed > newHits) newHits = needed;
+					}
+				}
+				else if (target <= base)
+				{
+					newHits = 0;
+				}
+				else if (curStat < 100)
+				{
+					newHits = curHits + (target - curStat) * 20;
+				}
+				else
+				{
+					newHits = (target - base) * 20;
+				}
+				if (newHits < 0) newHits = 0;
+				STATS::STAT_SET_INT(src.unarmedHits, newHits, TRUE);
+				break;
+			}
+
+			case STAT_IDX_LUNG:
+			{
+				// totalSeconds(TIME_UNDERWATER) / 30.0f + base
+				int curSecs = get_time_stat_seconds(src.timeUnderwater);
+				int newSecs = 0;
+				if (target >= 100)
+				{
+					newSecs = (curSecs > 3600) ? curSecs : 3600;
+					if (curStat < 100)
+					{
+						int needed = curSecs + (100 - curStat + 10) * 30;
+						if (needed > newSecs) newSecs = needed;
+					}
+				}
+				else if (target <= base)
+				{
+					newSecs = 0;
+				}
+				else if (curStat < 100)
+				{
+					newSecs = curSecs + (target - curStat) * 30;
+				}
+				else
+				{
+					newSecs = (target - base) * 30;
+				}
+				if (newSecs < 0) newSecs = 0;
+				set_time_stat_seconds(src.timeUnderwater, newSecs);
+				break;
+			}
+
+			case STAT_IDX_DRIVING:
+			{
+				// (NUMBER_NEAR_MISS - baseline) / 50.0f + base
+				int curNear = 0;
+				STATS::STAT_GET_INT(src.numberNearMiss, &curNear, -1);
+				int newNear = 0;
+				if (target >= 100)
+				{
+					newNear = (curNear > 6000) ? curNear : 6000;
+					if (curStat < 100)
+					{
+						int needed = curNear + (100 - curStat + 10) * 50;
+						if (needed > newNear) newNear = needed;
+					}
+				}
+				else if (target <= base)
+				{
+					newNear = 0;
+				}
+				else if (curStat < 100)
+				{
+					newNear = curNear + (target - curStat) * 50;
+				}
+				else
+				{
+					newNear = (target - base) * 50;
+				}
+				if (newNear < 0) newNear = 0;
+				STATS::STAT_SET_INT(src.numberNearMiss, newNear, TRUE);
+				break;
+			}
+
+			case STAT_IDX_FLYING:
+			{
+				// mins(TIME_DRIVING_PLANE)/10 + mins(TIME_DRIVING_HELI)/10 + PLANE_LANDINGS + flightSchoolMedals + base
+				int curLandings = 0;
+				STATS::STAT_GET_INT(src.planeLandings, &curLandings, -1);
+				int newLandings = 0;
+				if (target >= 100)
+				{
+					newLandings = (curLandings > 120) ? curLandings : 120;
+					if (curStat < 100)
+					{
+						int needed = curLandings + (100 - curStat + 10);
+						if (needed > newLandings) newLandings = needed;
+					}
+				}
+				else if (target <= base)
+				{
+					newLandings = 0;
+					set_time_stat_seconds(src.timeDrivingPlane, 0);
+					set_time_stat_seconds(src.timeDrivingHeli, 0);
+				}
+				else if (curStat < 100)
+				{
+					newLandings = curLandings + (target - curStat);
+				}
+				else
+				{
+					int flightMinsPts = (get_time_stat_minutes(src.timeDrivingPlane) + get_time_stat_minutes(src.timeDrivingHeli)) / 10;
+					newLandings = target - base - flightMinsPts;
+					if (newLandings < 0)
+					{
+						set_time_stat_seconds(src.timeDrivingPlane, 0);
+						set_time_stat_seconds(src.timeDrivingHeli, 0);
+						newLandings = target - base;
+					}
+				}
+				if (newLandings < 0) newLandings = 0;
+				STATS::STAT_SET_INT(src.planeLandings, newLandings, TRUE);
+				break;
+			}
+
+			case STAT_IDX_SHOOTING:
+			{
+				// (HITS_MISSION - baseM)/40 + ((HITS_PEDS_VEHICLES - HITS_MISSION) - baseP)/80 + rangeMedals + base
+				int curMission = 0;
+				int curTotal = 0;
+				STATS::STAT_GET_INT(src.hitsMission, &curMission, -1);
+				STATS::STAT_GET_INT(src.hitsPedsVehicles, &curTotal, -1);
+				int newMission = 0;
+				int newTotal = 0;
+				if (target >= 100)
+				{
+					int add = (curStat < 100) ? (100 - curStat + 10) * 40 : 0;
+					newMission = curMission + add;
+					if (newMission < 5000) newMission = 5000;
+					newTotal = curTotal + add;
+					if (newTotal < newMission) newTotal = newMission;
+					if (newTotal < 10000) newTotal = 10000;
+				}
+				else if (target <= base)
+				{
+					newMission = 0;
+					newTotal = 0;
+				}
+				else if (curStat < 100)
+				{
+					int deltaHits = (target - curStat) * 40;
+					newMission = curMission + deltaHits;
+					if (newMission < 0) newMission = 0;
+					newTotal = curTotal + deltaHits;
+					if (newTotal < newMission) newTotal = newMission;
+				}
+				else
+				{
+					newMission = (target - base) * 40;
+					newTotal = newMission;
+				}
+				STATS::STAT_SET_INT(src.hitsMission, newMission, TRUE);
+				STATS::STAT_SET_INT(src.hitsPedsVehicles, newTotal, TRUE);
+				break;
+			}
+
+			case STAT_IDX_STEALTH:
+			{
+				// (DIST_WALK_ST - baseW)/45.0f + ((KILLS_STEALTH - baseK)/2.0f)*1.5f + base
+				float curWalk = 0.0f;
+				int curKills = 0;
+				STATS::STAT_GET_FLOAT(src.distWalkStealth, &curWalk, -1);
+				STATS::STAT_GET_INT(src.killsStealth, &curKills, -1);
+				if (target >= 100)
+				{
+					float newWalk = (curWalk > 5000.0f) ? curWalk : 5000.0f;
+					if (curStat < 100)
+					{
+						float needed = curWalk + static_cast<float>(100 - curStat + 10) * 45.0f;
+						if (needed > newWalk) newWalk = needed;
+					}
+					int newKills = (curKills > 200) ? curKills : 200;
+					STATS::STAT_SET_FLOAT(src.distWalkStealth, newWalk, TRUE);
+					STATS::STAT_SET_INT(src.killsStealth, newKills, TRUE);
+				}
+				else if (target <= base)
+				{
+					STATS::STAT_SET_FLOAT(src.distWalkStealth, 0.0f, TRUE);
+					STATS::STAT_SET_INT(src.killsStealth, 0, TRUE);
+				}
+				else if (curStat < 100)
+				{
+					float newWalk = curWalk + static_cast<float>(target - curStat) * 45.0f + (target > curStat ? 5.0f : 0.0f);
+					if (newWalk < 0.0f)
+					{
+						newWalk = 0.0f;
+						STATS::STAT_SET_INT(src.killsStealth, 0, TRUE);
+					}
+					STATS::STAT_SET_FLOAT(src.distWalkStealth, newWalk, TRUE);
+				}
+				else
+				{
+					float newWalk = static_cast<float>(target - base) * 45.0f + 5.0f;
+					STATS::STAT_SET_FLOAT(src.distWalkStealth, newWalk, TRUE);
+					STATS::STAT_SET_INT(src.killsStealth, 0, TRUE);
+				}
+				break;
+			}
+		}
+	}
+
+	void flush_stats_save()
+	{
+		if (!STATS::STAT_SAVE_PENDING_OR_REQUESTED())
+		{
+			STATS::STAT_SAVE(0, FALSE, 3, FALSE);
+		}
+	}
+
+	void write_character_stat_value(int charIndex, int statIndex, int value, bool flushSave = true)
+	{
+		if (charIndex < 0 || charIndex > 2 || statIndex < 0 || statIndex >= PLAYER_STAT_COUNT)
+			return;
+
+		const int clamped = clamp_stat_value(value);
+		const int curStat = read_character_stat_value(charIndex, statIndex);
+		g_statsEditorOverride[charIndex][statIndex] = clamped;
+		g_statsEditorHasAnyOverride = true;
+
+		// Prevent the legacy Player Life -> Character Ability Stats bulk override from
+		// overwriting individual Stats Editor edits on respawn / character switch.
+		if (current_player_stats.value != 0)
+		{
+			current_player_stats.value = 0;
+			featurePlayerStatsUpdated = false;
+		}
+
+		ensure_stats_controller_hooked();
+		if (!g_statsControllerHookActive && MISC::GET_MISSION_FLAG() == 0)
+		{
+			MISC::TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME("stats_controller");
+		}
+
+		// Update underlying source activity stats first so selector.ysc (Alt wheel)
+		// and stats_controller.ysc both compute and preserve the new stat level.
+		write_ability_source_stats(charIndex, statIndex, clamped, curStat);
+
+		const Hash statHash = kCharacterStatHashes[charIndex][statIndex];
+		const BOOL setOk = STATS::STAT_SET_INT(statHash, clamped, TRUE);
+
+		if (PLAYER_STAT_DEFS[statIndex].alsoSetSpecialCharge)
+		{
+			if (clamped > 0)
+			{
+				PLAYER::SPECIAL_ABILITY_UNLOCK(get_sp_character_model_hash(charIndex), 0);
+			}
+			STATS::STAT_SET_INT(kCharacterSpecialChargeHashes[charIndex], clamped, TRUE);
+			if (clamped >= 100 && charIndex == resolve_active_sp_character_index())
+			{
+				PLAYER::SPECIAL_ABILITY_FILL_METER(PLAYER::PLAYER_ID(), TRUE, 0);
+			}
+		}
+
+		apply_active_character_stat_effects(charIndex, statIndex, clamped);
+
+		if (flushSave)
+		{
+			flush_stats_save();
+		}
+
+		if (!g_loggedFirstStatWrite)
+		{
+			int readBack = -1;
+			STATS::STAT_GET_INT(statHash, &readBack, -1);
+			std::ostringstream ss;
+			ss << "[StatsEditor] Wrote char=" << charIndex << " stat=" << PLAYER_STAT_DEFS[statIndex].suffix
+			   << " prev=" << curStat << " target=" << clamped << " ok=" << (setOk ? 1 : 0)
+			   << " readBack=" << readBack << " hookActive=" << (g_statsControllerHookActive ? 1 : 0);
+			write_text_to_log_file(ss.str());
+			g_loggedFirstStatWrite = true;
+		}
+	}
+
+	void set_all_stats_for_character(int charIndex, int value, bool flushSave = true)
+	{
+		for (int s = 0; s < PLAYER_STAT_COUNT; s++)
+		{
+			write_character_stat_value(charIndex, s, value, false);
+		}
+		if (flushSave)
+		{
+			flush_stats_save();
+		}
+	}
+
+	bool stats_editor_menu_interrupt()
+	{
+		return requireRefreshOfStatsEditor;
+	}
+
+	bool max_single_stat_menu_interrupt()
+	{
+		return requireRefreshOfMaxSingleStat;
+	}
+
+	bool onconfirm_max_single_stat_menu(MenuItem<int> choice)
+	{
+		if (choice.value >= 0 && choice.value < PLAYER_STAT_COUNT)
+		{
+			int charIndex = get_selected_stats_character_index();
+			write_character_stat_value(charIndex, choice.value, 100);
+			set_status_text(std::string(STATS_CHARACTER_NAMES[charIndex]) + " - " +
+				tr(PLAYER_STAT_DEFS[choice.value].trKey, PLAYER_STAT_DEFS[choice.value].caption) +
+				tr("StatsEditor.MaxedSuffix", " maxed (100%)"));
+			requireRefreshOfMaxSingleStat = true;
+			requireRefreshOfStatsEditor = true;
+		}
+		return false;
+	}
+
+	bool process_max_single_stat_menu()
+	{
+		bool result = false;
+		do
+		{
+			requireRefreshOfMaxSingleStat = false;
+			int charIndex = get_selected_stats_character_index();
+			const std::string caption = tr("StatsEditor.MaxSingleStat", "Max Single Stat") +
+				" (" + STATS_CHARACTER_NAMES[charIndex] + ")";
+			std::vector<MenuItem<int>*> menuItems;
+
+			for (int s = 0; s < PLAYER_STAT_COUNT; s++)
+			{
+				int currentVal = read_character_stat_value(charIndex, s);
+				MenuItem<int>* item = new MenuItem<int>();
+				item->caption = tr(PLAYER_STAT_DEFS[s].trKey, PLAYER_STAT_DEFS[s].caption) +
+					" (" + std::to_string(currentVal) + "%)";
+				item->value = s;
+				item->isLeaf = true;
+				menuItems.push_back(item);
+			}
+
+			result = draw_generic_menu<int>(menuItems, &statsEditorSingleMenuIndex, caption, onconfirm_max_single_stat_menu, nullptr, nullptr, max_single_stat_menu_interrupt);
+		}
+		while (requireRefreshOfMaxSingleStat);
+
+		return result;
+	}
+
+	bool process_edit_individual_stats_menu()
+	{
+		int charIndex = get_selected_stats_character_index();
+		const std::string caption = tr("StatsEditor.EditIndividualStats", "Edit Individual Stats") +
+			" (" + STATS_CHARACTER_NAMES[charIndex] + ")";
+		std::vector<MenuItem<int>*> menuItems;
+
+		for (int s = 0; s < PLAYER_STAT_COUNT; s++)
+		{
+			int statIdx = s;
+			DirectSelectFromListMenuItem* statItem = new DirectSelectFromListMenuItem(&STATS_EDITOR_LEVEL_CAPTIONS, [statIdx](int newIndex, SelectFromListMenuItem* source) {
+				if (newIndex < 0 || newIndex >= static_cast<int>(STATS_EDITOR_LEVEL_VALUES.size()))
+					return;
+				int activeChar = get_selected_stats_character_index();
+				int newVal = STATS_EDITOR_LEVEL_VALUES.at(newIndex);
+				write_character_stat_value(activeChar, statIdx, newVal);
+				set_status_text(std::string(STATS_CHARACTER_NAMES[activeChar]) + " - " +
+					tr(PLAYER_STAT_DEFS[statIdx].trKey, PLAYER_STAT_DEFS[statIdx].caption) + ": " +
+					STATS_EDITOR_LEVEL_CAPTIONS.at(newIndex));
+			});
+			statItem->onConfirmAction = [statIdx](DirectSelectFromListMenuItem* self) {
+				int maxIdx = static_cast<int>(STATS_EDITOR_LEVEL_VALUES.size()) - 1;
+				self->value = (self->value >= maxIdx) ? 0 : maxIdx;
+				if (self->onValueChangeCallback)
+				{
+					self->onValueChangeCallback(self->value, self);
+				}
+			};
+			statItem->wrap = true;
+			statItem->caption = tr(PLAYER_STAT_DEFS[s].trKey, PLAYER_STAT_DEFS[s].caption);
+			statItem->value = stat_value_to_slider_index(read_character_stat_value(charIndex, s));
+			menuItems.push_back(statItem);
+		}
+
+		return draw_generic_menu<int>(menuItems, &statsEditorIndividualMenuIndex, caption, nullptr, nullptr, nullptr);
+	}
+
+	bool onconfirm_stats_editor_menu(MenuItem<int> choice)
+	{
+		int charIndex = get_selected_stats_character_index();
+		switch (choice.value)
+		{
+			case STATS_ACTION_MAX_ALL:
+				set_all_stats_for_character(charIndex, 100);
+				set_status_text(std::string(STATS_CHARACTER_NAMES[charIndex]) + tr("StatsEditor.AllStatsMaxedSuffix", " - All stats maxed (100%)"));
+				requireRefreshOfStatsEditor = true;
+				break;
+			case STATS_ACTION_MAX_ALL_CHARS:
+				for (int c = 0; c < 3; c++)
+				{
+					set_all_stats_for_character(c, 100, false);
+				}
+				flush_stats_save();
+				set_status_text(tr("StatsEditor.AllCharactersStatsMaxed", "All characters' stats maxed (100%)"));
+				requireRefreshOfStatsEditor = true;
+				break;
+			case STATS_ACTION_RESET_ALL:
+				set_all_stats_for_character(charIndex, 0);
+				set_status_text(std::string(STATS_CHARACTER_NAMES[charIndex]) + tr("StatsEditor.AllStatsResetSuffix", " - All stats reset (0%)"));
+				requireRefreshOfStatsEditor = true;
+				break;
+			case STATS_ACTION_MAX_SINGLE:
+				process_max_single_stat_menu();
+				break;
+			case STATS_ACTION_EDIT_INDIVIDUAL:
+				process_edit_individual_stats_menu();
+				break;
+		}
+		return false;
+	}
+}
+
+static bool should_suppress_stats_controller_restart()
+{
+	return g_statsEditorHasAnyOverride && !g_statsControllerHookActive;
+}
+
+static void reset_stats_editor_overrides()
+{
+	for (int c = 0; c < 3; c++)
+	{
+		for (int s = 0; s < PLAYER_STAT_COUNT; s++)
+		{
+			g_statsEditorOverride[c][s] = -1;
+		}
+	}
+	g_statsEditorHasAnyOverride = false;
+	g_statsEditorLastActiveChar = -1;
+	statsEditorIndividualMenuIndex = 0;
+}
+
+static void update_stats_editor_overrides(BOOL bPlayerExists, Player player, Ped playerPed)
+{
+	if (!g_statsEditorHasAnyOverride || !bPlayerExists)
+		return;
+	if (STREAMING::IS_PLAYER_SWITCH_IN_PROGRESS() || DLC::GET_IS_LOADING_SCREEN_ACTIVE())
+		return;
+
+	ensure_stats_controller_hooked();
+
+	const int activeChar = resolve_active_sp_character_index();
+	const bool charChanged = (activeChar != g_statsEditorLastActiveChar);
+	const ULONGLONG now = GetTickCount64();
+
+	if (!charChanged && (now - g_statsEditorLastEnforceTick) < 500)
+		return;
+
+	g_statsEditorLastEnforceTick = now;
+	g_statsEditorLastActiveChar = activeChar;
+
+	if (!g_statsControllerHookActive && MISC::GET_MISSION_FLAG() == 0)
+	{
+		MISC::TERMINATE_ALL_SCRIPTS_WITH_THIS_NAME("stats_controller");
+	}
+
+	for (int c = 0; c < 3; c++)
+	{
+		for (int s = 0; s < PLAYER_STAT_COUNT; s++)
+		{
+			const int target = g_statsEditorOverride[c][s];
+			if (target < 0)
+				continue;
+
+			int cur = -1;
+			STATS::STAT_GET_INT(kCharacterStatHashes[c][s], &cur, -1);
+			if (cur != target)
+			{
+				STATS::STAT_SET_INT(kCharacterStatHashes[c][s], target, TRUE);
+			}
+			if (c == activeChar && (charChanged || cur != target))
+			{
+				apply_active_character_stat_effects(c, s, target);
+			}
+		}
+	}
+}
+
+bool process_stats_editor_menu()
+{
+	const std::string caption = tr("StatsEditor.Title", "Stats Editor");
+	bool result = false;
+
+	do
+	{
+		requireRefreshOfStatsEditor = false;
+		std::vector<MenuItem<int>*> menuItems;
+
+		DirectSelectFromListMenuItem* charItem = new DirectSelectFromListMenuItem(&STATS_EDITOR_CHARACTER_CAPTIONS, [](int newIndex, SelectFromListMenuItem* source) {
+			statsEditorCharacterIndex = newIndex;
+		});
+		charItem->onConfirmAction = [](DirectSelectFromListMenuItem* self) {
+			self->handleRightPress();
+		};
+		charItem->wrap = true;
+		charItem->caption = tr("StatsEditor.Character", "Character");
+		charItem->value = statsEditorCharacterIndex;
+		menuItems.push_back(charItem);
+
+		MenuItem<int>* item = new MenuItem<int>();
+		item->caption = tr("StatsEditor.MaxAllStats", "Max All Stats");
+		item->value = STATS_ACTION_MAX_ALL;
+		item->isLeaf = true;
+		menuItems.push_back(item);
+
+		item = new MenuItem<int>();
+		item->caption = tr("StatsEditor.MaxAllCharactersStats", "Max All Characters' Stats");
+		item->value = STATS_ACTION_MAX_ALL_CHARS;
+		item->isLeaf = true;
+		menuItems.push_back(item);
+
+		item = new MenuItem<int>();
+		item->caption = tr("StatsEditor.ResetAllStats", "Reset All Stats (0%)");
+		item->value = STATS_ACTION_RESET_ALL;
+		item->isLeaf = true;
+		menuItems.push_back(item);
+
+		item = new MenuItem<int>();
+		item->caption = tr("StatsEditor.MaxSingleStat", "Max Single Stat");
+		item->value = STATS_ACTION_MAX_SINGLE;
+		item->isLeaf = false;
+		menuItems.push_back(item);
+
+		item = new MenuItem<int>();
+		item->caption = tr("StatsEditor.EditIndividualStats", "Edit Individual Stats");
+		item->value = STATS_ACTION_EDIT_INDIVIDUAL;
+		item->isLeaf = false;
+		menuItems.push_back(item);
+
+		result = draw_generic_menu<int>(menuItems, &statsEditorMenuIndex, caption, onconfirm_stats_editor_menu, nullptr, nullptr, stats_editor_menu_interrupt);
+	}
+	while (requireRefreshOfStatsEditor);
+
+	return result;
+}
+
 bool maxwantedlevel_menu() {
 	const std::string caption = "Wanted Level Settings Options";
 
@@ -2268,6 +3288,10 @@ void onconfirm_player_data(MenuItem<int> choice){
 	process_player_life_menu();
 }
 
+void onconfirm_player_stats_editor(MenuItem<int> choice){
+	process_stats_editor_menu();
+}
+
 void onconfirm_player_prison(MenuItem<int> choice){
 	process_player_prison_menu();
 }
@@ -2289,7 +3313,7 @@ bool onconfirm_player_menu(MenuItem<int> choice){
 }
 
 void process_player_menu(){
-	const int lineCount = 29;
+	const int lineCount = 30;
 
 	const std::string caption = "Player Options";
 
@@ -2310,6 +3334,7 @@ void process_player_menu(){
 		{"Wanted Fugitive", NULL, NULL, false, STANDARD, onconfirm_player_wanted_fugitive},
 
 		// --- Abilities & movement ---
+		{tr("MainMenu.StatsEditor", "Stats Editor"), NULL, NULL, false, STANDARD, onconfirm_player_stats_editor},
 		{"Unlimited Ability", &featurePlayerUnlimitedAbility, NULL, true},
 		{"Player Movement Speed", NULL, NULL, false, STANDARD, onconfirm_player_movement_speed_item},
 		{"Can Run In Apartments", &featurePlayerRunApartments, NULL, true},
@@ -2528,7 +3553,11 @@ void reset_globals(){
 	activeLineIndexMain =
 	activeLineIndexPlayer =
 	activeLineIndexWantedFreeze =
+	statsEditorMenuIndex =
+	statsEditorSingleMenuIndex =
+	statsEditorCharacterIndex =
 	frozenWantedLevel = 0;
+	reset_stats_editor_overrides();
 	
 	current_player_health.value = 6;
 	current_regen_speed.value = 4;
