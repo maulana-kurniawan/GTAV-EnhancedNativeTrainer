@@ -7,14 +7,15 @@ It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Rob Pridham and fellow contributors 2015
 
-Modified 2026-12-01: Added No Recoil unload cleanup in ScriptTidyUp().
+Modified 2026-12-01: Added No Recoil unload cleanup in ScriptTidyUp(), and
+updated default activation hotkey note to F5.
 */
 
 /*
-	F4					activate
+	F5					activate
 	NUM2/8/4/6			navigate thru the menus and lists (numlock must be on)
 	NUM5 				select
-	NUM0/BACKSPACE/F4 	back
+	NUM0/BACKSPACE/F5 	back
 	NUM9/3 				use vehicle boost when active
 	NUM+ 				use vehicle rockets when active
 */

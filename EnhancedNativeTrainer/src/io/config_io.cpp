@@ -2,6 +2,8 @@
 Part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Rob Pridham and fellow contributors 2015
+
+Modified 2026-12-01: Changed default main menu toggle hotkey from VK_F4 to VK_F5.
 */
 
 // exclude(): ISequentialStream/_FILETIME are already declared via other Windows headers pulled in
@@ -505,7 +507,7 @@ TrainerConfig::TrainerConfig(){
 }
 
 KeyInputConfig::KeyInputConfig(){
-	this->keyConfigs[KeyConfig::KEY_TOGGLE_MAIN_MENU] = new KeyConfig(VK_F4);
+	this->keyConfigs[KeyConfig::KEY_TOGGLE_MAIN_MENU] = new KeyConfig(VK_F5);
 
 	this->keyConfigs[KeyConfig::KEY_MENU_UP] = new KeyConfig(VK_NUMPAD8);
 	this->keyConfigs[KeyConfig::KEY_MENU_DOWN] = new KeyConfig(VK_NUMPAD2);

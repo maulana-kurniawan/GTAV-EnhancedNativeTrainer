@@ -9,9 +9,10 @@
     If you manage to assign the same key to multiple functions, who knows?
     
     Use VK_NOTHING to signify no assignment.
-    
+
+    Modified 2026-12-01: Changed default toggle_main_menu binding from VK_F4 to VK_F5.
     -->
-    <key function="toggle_main_menu" value="VK_F4"/>
+    <key function="toggle_main_menu" value="VK_F5"/>
 
     <key function="menu_up" value="VK_NUMPAD8"/>
     <key function="menu_down" value="VK_NUMPAD2"/>
