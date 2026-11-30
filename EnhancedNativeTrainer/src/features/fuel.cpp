@@ -6,6 +6,8 @@ http://dev-c.com
 It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Rob Pridham and fellow contributors 2015
+
+Modified 2026-12-01: Exposed get_entity_address() helper wrapping the dual-game entity resolver.
 */
 
 #include "vehicles.h"
@@ -107,14 +109,16 @@ getEntityAddress_t getEntityAddress = [] () -> getEntityAddress_t {
 	return ScanPattern("83 F9 FF 74 31 4C 8B 0D ? ? ? ? 44 8B C1 49 8B 41 08").As<getEntityAddress_t>();
 }();
 
-BYTE* GetAddress(Vehicle handle) {
-	// getEntityAddress is resolved from a Legacy-only byte pattern (see above); on Enhanced,
-	// or an unmatched future Legacy build, it stays null, so guard the call through it.
-	if (!getEntityAddress)
+std::uintptr_t get_entity_address(Entity handle) {
+	if (!getEntityAddress || handle == 0)
 	{
-		return nullptr;
+		return 0;
 	}
-	return reinterpret_cast<BYTE*>(getEntityAddress(handle));
+	return getEntityAddress(handle);
+}
+
+BYTE* GetAddress(Vehicle handle) {
+	return reinterpret_cast<BYTE*>(get_entity_address(handle));
 }
 
 //float get_vehicle_fuel_level(Vehicle vehicle)

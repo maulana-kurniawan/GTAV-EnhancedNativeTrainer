@@ -6,6 +6,9 @@ http://dev-c.com
 It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Sondai Smith and fellow contributors 2015
+
+Modified 2026-12-01: Added No Recoil (validated CWeaponInfo patch + restore + native fallback)
+in Weapon Options.
 */
 
 #include "script.h"
@@ -18,11 +21,17 @@ https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 #include "..\io\config_io.h"
 #include "..\io\controller.h"
 #include "..\io\io.h"
+#include "..\memory\Scanner.h"
+#include "..\utils.h"
 #include <ctime>
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <set>
 #include <sstream>
 #include <map>
+#include <unordered_map>
 #include <cstring>
 
 int activeLineIndexWeapon = 0;
@@ -90,6 +99,7 @@ bool featureWeaponInfiniteAmmo = false;
 ToggleFeature featureWeaponInfiniteParachutes{false, false};
 ToggleFeature featureWeaponNoParachutes{false, false};
 bool featureWeaponNoReload = false;
+ToggleFeature featureWeaponNoRecoil{false, false};
 bool featureCopTakeWeapon = false;
 bool featureWeaponFireAmmo = false;
 bool featureWeaponExplosiveAmmo = false;
@@ -280,6 +290,815 @@ int WeaponsNoReticle = 0;
 // Load Saved Weapons Automatically
 const std::vector<std::string> WEAPONS_SAVED_LOAD_CAPTIONS{ "OFF", "Add To Inventory", "Saved Weapons Only" };
 int WeaponsSavedLoad = 0;
+
+namespace
+{
+	// Known CPed -> CPedWeaponManager* offsets across GTA V Legacy & Enhanced builds:
+	// 0x10B8 (Legacy b2802+ & Enhanced), 0x10D8 (Legacy b1604..b2699), 0x10C8 (older Legacy).
+	constexpr std::uintptr_t kPedWeaponManagerCandidates[] = { 0x10B8, 0x10D8, 0x10C8, 0x10A8 };
+	constexpr std::uintptr_t kPedWeaponManagerProbeStart   = 0x1060;
+	constexpr std::uintptr_t kPedWeaponManagerProbeEnd     = 0x1160;
+	constexpr std::uintptr_t kWeaponManagerOwnerOffset     = 0x0010; // CPed* m_owner
+	constexpr std::uintptr_t kWeaponManagerSelectedHashOff = 0x0018; // uint32_t m_selected_weapon_hash
+	constexpr std::uintptr_t kWeaponManagerInfoOffset      = 0x0020; // CWeaponInfo* m_weapon_info
+	constexpr std::uintptr_t kWeaponManagerVehInfoOffset   = 0x0070; // CWeaponInfo* m_vehicle_weapon_info
+
+	// Default CWeaponInfo field offsets (RAGE parStructure / GTAV-Classes layout,
+	// verified across GTA V Legacy b2802..b3504+ and GTA V Enhanced).
+	constexpr std::uintptr_t kWeaponInfoNameHashOffset             = 0x0010; // Hash
+	constexpr std::uintptr_t kWeaponInfoModelHashOffset            = 0x0014; // Hash
+	constexpr std::uintptr_t kDefaultSpreadOffset                  = 0x0074; // float m_accuracy_spread (ClipSize at -0x04, TBS at +0xC8)
+	constexpr std::uintptr_t kDefaultShakeAmpOffset                = 0x02F4; // float m_recoil_shake_amplitude (Range at -0x68, Hashes at -0x10..-0x08)
+	constexpr std::uintptr_t kDefaultHumanNameHashOffset           = 0x05BC; // uint32_t m_human_name_hash (IK recoil at -0x3C..-0x30, Sway at +0x14..+0x30)
+
+	constexpr std::uintptr_t kShakeAmpCandidates[] = {
+		0x02F4, 0x02F8, 0x02FC, 0x02F0, 0x02EC, 0x02E8, 0x02E4, 0x02DC, 0x02D8
+	};
+
+	constexpr Hash kWeaponUnarmedHash = 0xA2719263;
+
+	struct RageAtArrayPtr
+	{
+		std::uintptr_t* data;
+		std::uint16_t size;
+		std::uint16_t capacity;
+		std::uint32_t pad;
+	};
+
+	struct SavedWeaponRecoil
+	{
+		Hash weaponHash = 0;
+
+		// Block 1: Accuracy spread & recoil bloom (spreadOffset + 0x00..0x14)
+		//   [0] m_accuracy_spread (0x0074)
+		//   [1] m_accurate_mode_accuracy_modifier (0x0078)
+		//   [2] m_run_and_gun_accuracy (0x007C)
+		//   [3] m_run_and_gun_min_accuracy (0x0080)
+		//   [4] m_recoil_accuracy_max (0x0084)
+		//   [5] m_recoil_error_time (0x0088)
+		bool hasAccuracyBlock = false;
+		std::uintptr_t spreadOffset = kDefaultSpreadOffset;
+		std::array<float, 6> accuracyValues{};
+
+		// Block 2: Camera recoil shake & pitch climb (shakeAmpOffset - 0x10..+0x00)
+		//   -0x10: m_recoil_shake_hash (0x02E4)
+		//   -0x0C: m_recoil_shake_hash_first_person (0x02E8)
+		//   -0x08: m_accuracy_offset_shake_hash (0x02EC)
+		//   +0x00: m_recoil_shake_amplitude (0x02F4)
+		bool hasShakeBlock = false;
+		std::uintptr_t shakeAmpOffset = kDefaultShakeAmpOffset;
+		std::uint32_t recoilShakeHash = 0;
+		std::uint32_t recoilShakeHashFP = 0;
+		std::uint32_t accuracyOffsetShakeHash = 0;
+		float recoilShakeAmplitude = 0.0f;
+
+		// Block 3: Physical/visual weapon IK recoil kickback (humanNameOffset - 0x3C..-0x30)
+		//   [0] m_ik_recoil_displacement (0x0580)
+		//   [1] m_ik_recoil_displacement_scope (0x0584)
+		//   [2] m_ik_recoil_displacement_scale_backward (0x0588)
+		//   [3] m_ik_recoil_displacement_scale_vertical (0x058C)
+		bool hasIkBlock = false;
+		std::uintptr_t humanNameOffset = kDefaultHumanNameHashOffset;
+		std::array<float, 4> ikValues{};
+
+		// Block 4: Aim/fire breathing & lean sway (humanNameOffset + 0x14..+0x30)
+		//   [0..3] aiming/firing/stealth breathing additive weights (0x05D0..0x05DC)
+		//   [4..7] aiming/firing/stealth lean additive weights (0x05E0..0x05EC)
+		bool hasSwayBlock = false;
+		std::array<float, 8> swayValues{};
+	};
+
+	std::unordered_map<std::uintptr_t, SavedWeaponRecoil> g_savedWeaponRecoil;
+	std::uintptr_t g_cachedWeaponManagerOffset = 0;
+	std::uintptr_t g_cachedShakeAmpOffset = 0;
+
+	bool g_patternsInitialized = false;
+	std::uintptr_t** g_pedFactoryPtr = nullptr;
+	RageAtArrayPtr* g_weaponAndAmmoInfoArray = nullptr;
+	std::uintptr_t g_patternWeaponManagerOffset = 0;
+	std::uintptr_t g_patternSpreadOffset = 0;
+	std::uintptr_t g_patternShakeAmpOffset = 0;
+	std::uintptr_t g_patternHumanNameOffset = 0;
+
+	bool g_loggedResolverDiag = false;
+	bool g_loggedFirstPatchDiag = false;
+	bool g_loggedResolveFailure = false;
+
+	bool is_memory_accessible(std::uintptr_t addr, std::size_t size, bool requireWrite)
+	{
+		if (addr < 0x10000 || size == 0 || addr > (UINTPTR_MAX - size))
+			return false;
+
+		MEMORY_BASIC_INFORMATION mbi{};
+		if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0)
+			return false;
+		if (mbi.State != MEM_COMMIT)
+			return false;
+		if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+			return false;
+
+		const DWORD baseProtect = mbi.Protect & 0xFF;
+		const bool readable = (baseProtect == PAGE_READONLY || baseProtect == PAGE_READWRITE ||
+		                       baseProtect == PAGE_WRITECOPY || baseProtect == PAGE_EXECUTE_READ ||
+		                       baseProtect == PAGE_EXECUTE_READWRITE || baseProtect == PAGE_EXECUTE_WRITECOPY);
+		const bool writable = (baseProtect == PAGE_READWRITE || baseProtect == PAGE_WRITECOPY ||
+		                       baseProtect == PAGE_EXECUTE_READWRITE || baseProtect == PAGE_EXECUTE_WRITECOPY);
+		if (requireWrite ? !writable : !readable)
+			return false;
+
+		const std::uintptr_t regionEnd = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+		return (addr + size) <= regionEnd;
+	}
+
+	void init_no_recoil_patterns()
+	{
+		if (g_patternsInitialized)
+			return;
+		g_patternsInitialized = true;
+
+		if (IsEnhanced())
+		{
+			// CPedFactory** (YimMenuV2 Enhanced pattern)
+			if (auto p = ScanPattern("C7 40 30 03 00 00 00 48 8B 0D"))
+			{
+				g_pedFactoryPtr = p.Add(10).Rip().As<std::uintptr_t**>();
+			}
+			// Global sorted CItemInfo* array (ScriptHookVDotNetEnhanced pattern)
+			if (auto p = ScanPattern("FF CE 31 C9 4C 8B 05"))
+			{
+				g_weaponAndAmmoInfoArray = p.Add(7).Rip().As<RageAtArrayPtr*>();
+			}
+			// CPed::m_ped_intelligence -> +0x18 = m_weapon_manager
+			if (auto p = ScanPattern("75 ? 48 8B 8F ? ? ? ? 89 F2 48 83 C4"))
+			{
+				const std::int32_t intelOff = p.Add(5).As<const std::int32_t&>();
+				if (intelOff >= 0x1000 && intelOff <= 0x1200 && (intelOff % 8) == 0)
+				{
+					g_patternWeaponManagerOffset = static_cast<std::uintptr_t>(intelOff) + 0x18;
+				}
+			}
+			// CWeaponInfo::m_human_name_hash offset
+			if (auto p = ScanPattern("8B 91 ? ? ? ? 39 D0 75 ? EB"))
+			{
+				const std::int32_t off = p.Add(2).As<const std::int32_t&>();
+				if (off >= 0x0500 && off <= 0x0700 && (off % 4) == 0)
+				{
+					g_patternHumanNameOffset = static_cast<std::uintptr_t>(off);
+				}
+			}
+		}
+		else
+		{
+			// CPedFactory** (Legacy WorldPTR)
+			if (auto p = ScanPattern("48 8B 05 ? ? ? ? 45 ? ? ? ? 48 8B 48 08 48 85 C9 74 07"))
+			{
+				g_pedFactoryPtr = p.Add(3).Rip().As<std::uintptr_t**>();
+			}
+			// Global sorted CItemInfo* array (ScriptHookVDotNetEnhanced Legacy pattern)
+			if (auto p = ScanPattern("48 8B 05 ? ? ? ? 41 8B 1E"))
+			{
+				g_weaponAndAmmoInfoArray = p.Add(3).Rip().As<RageAtArrayPtr*>();
+			}
+			// CPed::m_ped_intelligence -> +0x18 = m_weapon_manager
+			if (auto p = ScanPattern("48 85 C0 74 7F F6 80 ? ? ? ? 02 75 76"))
+			{
+				if (is_memory_accessible(p.Add(0x11).As<std::uintptr_t>(), sizeof(std::int32_t), false))
+				{
+					const std::int32_t intelOff = p.Add(0x11).As<const std::int32_t&>();
+					if (intelOff >= 0x1000 && intelOff <= 0x1200 && (intelOff % 8) == 0)
+					{
+						g_patternWeaponManagerOffset = static_cast<std::uintptr_t>(intelOff) + 0x18;
+					}
+				}
+			}
+			// CWeaponInfo::m_accuracy_spread offset (FiveM WeaponExtraNatives Legacy pattern)
+			if (auto p = ScanPattern("F3 0F 10 43 ? F3 0F 59 05 ? ? ? ? F3 0F 2C C0"))
+			{
+				const std::uint8_t off = p.Add(4).As<const std::uint8_t&>();
+				if (off >= 0x0050 && off <= 0x00C0 && (off % 4) == 0)
+				{
+					g_patternSpreadOffset = static_cast<std::uintptr_t>(off);
+				}
+			}
+			// CWeaponInfo::m_recoil_shake_amplitude offset (FiveM WeaponExtraNatives Legacy pattern)
+			if (auto p = ScanPattern("48 8B 47 40 F3 0F 10 B0 ? ? ? ?"))
+			{
+				const std::int32_t off = p.Add(8).As<const std::int32_t&>();
+				if (off >= 0x0240 && off <= 0x03C0 && (off % 4) == 0)
+				{
+					g_patternShakeAmpOffset = static_cast<std::uintptr_t>(off);
+					g_cachedShakeAmpOffset = g_patternShakeAmpOffset;
+				}
+			}
+			// CWeaponInfo::m_human_name_hash offset
+			if (auto p = ScanPattern("84 C0 74 20 48 8B 47 40 48 85 C0 74 08 8B B0 ? ? ? ? EB 02 33 F6 48 8D 4D 48 E8"))
+			{
+				const std::int32_t off = p.Add(15).As<const std::int32_t&>();
+				if (off >= 0x0500 && off <= 0x0700 && (off % 4) == 0)
+				{
+					g_patternHumanNameOffset = static_cast<std::uintptr_t>(off);
+				}
+			}
+		}
+
+		std::ostringstream ss;
+		ss << "[NoRecoil] Init (" << (IsEnhanced() ? "Enhanced" : "Legacy") << "): "
+		   << "pedFactory=" << (g_pedFactoryPtr ? "ok" : "null")
+		   << ", weaponArr=" << (g_weaponAndAmmoInfoArray ? "ok" : "null")
+		   << ", patWmOff=0x" << std::hex << std::uppercase << g_patternWeaponManagerOffset
+		   << ", patSpreadOff=0x" << g_patternSpreadOffset
+		   << ", patShakeAmpOff=0x" << g_patternShakeAmpOffset
+		   << ", patHumanNameOff=0x" << g_patternHumanNameOffset;
+		write_text_to_log_file(ss.str());
+	}
+
+	std::uintptr_t resolve_local_ped_address(Ped playerPed, const char** outSource)
+	{
+		if (const std::uintptr_t addr = get_entity_address(playerPed))
+		{
+			if (outSource) *outSource = "get_entity_address";
+			return addr;
+		}
+		if (g_pedFactoryPtr && is_memory_accessible(reinterpret_cast<std::uintptr_t>(g_pedFactoryPtr), sizeof(std::uintptr_t), false))
+		{
+			const std::uintptr_t factory = reinterpret_cast<std::uintptr_t>(*g_pedFactoryPtr);
+			if (factory >= 0x10000 && is_memory_accessible(factory + 0x08, sizeof(std::uintptr_t), false))
+			{
+				const std::uintptr_t localPed = *reinterpret_cast<const std::uintptr_t*>(factory + 0x08);
+				if (localPed >= 0x10000 && (localPed & 0x7) == 0)
+				{
+					if (outSource) *outSource = "CPedFactory";
+					return localPed;
+				}
+			}
+		}
+		return 0;
+	}
+
+	bool validate_weapon_info_header(std::uintptr_t wi, Hash weaponHash, Hash modelHash, bool requireStrictAnchor, int clipSize, float tbs)
+	{
+		if (wi < 0x10000 || (wi & 0x7) != 0)
+			return false;
+		if (!is_memory_accessible(wi, 0x300, false))
+			return false;
+
+		const Hash memName = *reinterpret_cast<const Hash*>(wi + kWeaponInfoNameHashOffset);
+		if (memName != weaponHash)
+			return false;
+
+		if (modelHash != 0)
+		{
+			const Hash memModel = *reinterpret_cast<const Hash*>(wi + kWeaponInfoModelHashOffset);
+			if (memModel != modelHash)
+				return false;
+		}
+		else if (requireStrictAnchor)
+		{
+			return false;
+		}
+
+		if (requireStrictAnchor)
+		{
+			const std::uintptr_t spreadOff = g_patternSpreadOffset != 0 ? g_patternSpreadOffset : kDefaultSpreadOffset;
+			const bool clipOk = (clipSize > 0) &&
+			                    (*reinterpret_cast<const std::uint32_t*>(wi + spreadOff - 0x04) == static_cast<std::uint32_t>(clipSize));
+			const bool tbsOk = (tbs > 0.0f) &&
+			                   (std::fabs(*reinterpret_cast<const float*>(wi + spreadOff + 0xC8) - tbs) < 0.002f);
+			if (!clipOk && !tbsOk)
+				return false;
+		}
+
+		return true;
+	}
+
+	std::uintptr_t try_read_weapon_info_at_offset(std::uintptr_t pedAddr, std::uintptr_t wmOffset, std::uintptr_t wmInfoFieldOffset, Hash weaponHash, Hash modelHash, bool requireStrictAnchor, int clipSize, float tbs)
+	{
+		if (!is_memory_accessible(pedAddr + wmOffset, sizeof(std::uintptr_t), false))
+			return 0;
+
+		const std::uintptr_t wm = *reinterpret_cast<const std::uintptr_t*>(pedAddr + wmOffset);
+		if (wm < 0x10000 || (wm & 0x7) != 0)
+			return 0;
+		if (!is_memory_accessible(wm, wmInfoFieldOffset + sizeof(std::uintptr_t), false))
+			return 0;
+
+		// CPedWeaponManager::m_owner at +0x10 points back to pedAddr — strong anti-false-positive check.
+		if (requireStrictAnchor && *reinterpret_cast<const std::uintptr_t*>(wm + kWeaponManagerOwnerOffset) != pedAddr)
+			return 0;
+
+		const std::uintptr_t wi = *reinterpret_cast<const std::uintptr_t*>(wm + wmInfoFieldOffset);
+		if (!validate_weapon_info_header(wi, weaponHash, modelHash, requireStrictAnchor, clipSize, tbs))
+			return 0;
+
+		return wi;
+	}
+
+	std::uintptr_t find_weapon_info_in_global_array(Hash weaponHash, Hash modelHash, int clipSize, float tbs)
+	{
+		if (!g_weaponAndAmmoInfoArray)
+			return 0;
+		if (!is_memory_accessible(reinterpret_cast<std::uintptr_t>(g_weaponAndAmmoInfoArray), sizeof(RageAtArrayPtr), false))
+			return 0;
+
+		const std::uint16_t count = g_weaponAndAmmoInfoArray->size;
+		const std::uintptr_t dataAddr = reinterpret_cast<std::uintptr_t>(g_weaponAndAmmoInfoArray->data);
+		if (count == 0 || count > 8192 || dataAddr < 0x10000 || (dataAddr & 0x7) != 0)
+			return 0;
+		if (!is_memory_accessible(dataAddr, static_cast<std::size_t>(count) * sizeof(std::uintptr_t), false))
+			return 0;
+
+		const std::uintptr_t* items = g_weaponAndAmmoInfoArray->data;
+
+		// Primary: binary search (array is sorted ascending by CItemInfo::m_name).
+		int low = 0;
+		int high = static_cast<int>(count) - 1;
+		while (low <= high)
+		{
+			const int mid = low + ((high - low) >> 1);
+			const std::uintptr_t item = items[mid];
+			if (item < 0x10000 || (item & 0x7) != 0 || !is_memory_accessible(item + kWeaponInfoNameHashOffset, sizeof(Hash), false))
+				break;
+			const Hash itemHash = *reinterpret_cast<const Hash*>(item + kWeaponInfoNameHashOffset);
+			if (itemHash == weaponHash)
+			{
+				if (validate_weapon_info_header(item, weaponHash, modelHash, false, clipSize, tbs))
+					return item;
+				break;
+			}
+			if (itemHash < weaponHash)
+				low = mid + 1;
+			else
+				high = mid - 1;
+		}
+
+		// Bounded linear fallback in case a mod unsorted or resized the table.
+		for (std::uint16_t idx = 0; idx < count; ++idx)
+		{
+			const std::uintptr_t item = items[idx];
+			if (item < 0x10000 || (item & 0x7) != 0 || !is_memory_accessible(item + kWeaponInfoNameHashOffset, sizeof(Hash), false))
+				continue;
+			if (*reinterpret_cast<const Hash*>(item + kWeaponInfoNameHashOffset) == weaponHash)
+			{
+				if (validate_weapon_info_header(item, weaponHash, modelHash, false, clipSize, tbs))
+					return item;
+			}
+		}
+
+		return 0;
+	}
+
+	std::uintptr_t resolve_weapon_info(Ped playerPed, Hash weaponHash, bool isVehicleWeapon)
+	{
+		init_no_recoil_patterns();
+
+		const Hash modelHash = WEAPON::GET_WEAPONTYPE_MODEL(weaponHash);
+		const int clipSize = WEAPON::GET_WEAPON_CLIP_SIZE(weaponHash);
+		const float tbs = WEAPON::GET_WEAPON_TIME_BETWEEN_SHOTS(weaponHash);
+		const std::uintptr_t wmInfoFieldOffset = isVehicleWeapon ? kWeaponManagerVehInfoOffset : kWeaponManagerInfoOffset;
+
+		const char* pedSource = nullptr;
+		const std::uintptr_t pedAddr = resolve_local_ped_address(playerPed, &pedSource);
+		if (pedAddr != 0)
+		{
+			if (g_cachedWeaponManagerOffset != 0)
+			{
+				if (const std::uintptr_t wi = try_read_weapon_info_at_offset(pedAddr, g_cachedWeaponManagerOffset, wmInfoFieldOffset, weaponHash, modelHash, false, clipSize, tbs))
+					return wi;
+			}
+
+			if (g_patternWeaponManagerOffset != 0)
+			{
+				if (const std::uintptr_t wi = try_read_weapon_info_at_offset(pedAddr, g_patternWeaponManagerOffset, wmInfoFieldOffset, weaponHash, modelHash, false, clipSize, tbs))
+				{
+					g_cachedWeaponManagerOffset = g_patternWeaponManagerOffset;
+					if (!g_loggedResolverDiag)
+					{
+						std::ostringstream ss;
+						ss << "[NoRecoil] Resolved via " << (pedSource ? pedSource : "ped")
+						   << " + pattern CPedWeaponManager 0x" << std::hex << std::uppercase << g_cachedWeaponManagerOffset;
+						write_text_to_log_file(ss.str());
+						g_loggedResolverDiag = true;
+					}
+					return wi;
+				}
+			}
+
+			for (std::uintptr_t candidate : kPedWeaponManagerCandidates)
+			{
+				if (const std::uintptr_t wi = try_read_weapon_info_at_offset(pedAddr, candidate, wmInfoFieldOffset, weaponHash, modelHash, false, clipSize, tbs))
+				{
+					g_cachedWeaponManagerOffset = candidate;
+					if (!g_loggedResolverDiag)
+					{
+						std::ostringstream ss;
+						ss << "[NoRecoil] Resolved via " << (pedSource ? pedSource : "ped")
+						   << " + CPedWeaponManager 0x" << std::hex << std::uppercase << candidate;
+						write_text_to_log_file(ss.str());
+						g_loggedResolverDiag = true;
+					}
+					return wi;
+				}
+			}
+
+			for (std::uintptr_t off = kPedWeaponManagerProbeStart; off <= kPedWeaponManagerProbeEnd; off += sizeof(std::uintptr_t))
+			{
+				if (const std::uintptr_t wi = try_read_weapon_info_at_offset(pedAddr, off, wmInfoFieldOffset, weaponHash, modelHash, true, clipSize, tbs))
+				{
+					g_cachedWeaponManagerOffset = off;
+					if (!g_loggedResolverDiag)
+					{
+						std::ostringstream ss;
+						ss << "[NoRecoil] Resolved via " << (pedSource ? pedSource : "ped")
+						   << " + fallback scan CPedWeaponManager 0x" << std::hex << std::uppercase << off;
+						write_text_to_log_file(ss.str());
+						g_loggedResolverDiag = true;
+					}
+					return wi;
+				}
+			}
+		}
+
+		// Global CItemInfo table fallback — works even if CPed resolution or offsets shifted.
+		if (const std::uintptr_t wi = find_weapon_info_in_global_array(weaponHash, modelHash, clipSize, tbs))
+		{
+			if (!g_loggedResolverDiag)
+			{
+				write_text_to_log_file("[NoRecoil] Resolved CWeaponInfo via global WeaponAndAmmoInfoArray fallback");
+				g_loggedResolverDiag = true;
+			}
+			return wi;
+		}
+
+		if (!g_loggedResolveFailure)
+		{
+			std::ostringstream ss;
+			ss << "[NoRecoil] Could not resolve CWeaponInfo for weapon 0x" << std::hex << std::uppercase << weaponHash
+			   << " (pedAddr=0x" << pedAddr << ")";
+			write_text_to_log_file(ss.str());
+			g_loggedResolveFailure = true;
+		}
+		return 0;
+	}
+
+	bool validate_shake_block_at(std::uintptr_t weaponInfo, std::uintptr_t ampOff, float nativeRange, bool allowWithoutNativeRange)
+	{
+		if (ampOff < 0x68)
+			return false;
+		if (!is_memory_accessible(weaponInfo + ampOff - 0x68, 0x74, true))
+			return false;
+
+		const float memRange = *reinterpret_cast<const float*>(weaponInfo + ampOff - 0x68);
+		if (!std::isfinite(memRange))
+			return false;
+
+		if (nativeRange >= 5.0f)
+		{
+			if (memRange < 5.0f || memRange > 5000.0f)
+				return false;
+			const float ratio = memRange / nativeRange;
+			const bool rangeMatches = (std::fabs(memRange - nativeRange) < 1.0f) || (ratio >= 0.4f && ratio <= 2.5f);
+			if (!rangeMatches)
+				return false;
+		}
+		else
+		{
+			if (!allowWithoutNativeRange)
+				return false;
+			if (memRange < 1.0f || memRange > 10000.0f)
+				return false;
+		}
+
+		// MinTimeBetweenRecoilShakes at ampOff - 0x04 can appear as uint32 ms (e.g. 150)
+		// or float depending on parser/build, or -1 sentinel; accept any sane value.
+		const std::uint32_t minTimeU32 = *reinterpret_cast<const std::uint32_t*>(weaponInfo + ampOff - 0x04);
+		const float minTimeF32 = *reinterpret_cast<const float*>(weaponInfo + ampOff - 0x04);
+		const bool minTimeOk = (minTimeU32 <= 60000u || minTimeU32 == 0xFFFFFFFFu) ||
+		                       (std::isfinite(minTimeF32) && minTimeF32 >= -2.0f && minTimeF32 <= 60000.0f);
+		if (!minTimeOk)
+			return false;
+
+		const float origShakeAmp = *reinterpret_cast<const float*>(weaponInfo + ampOff);
+		const float origExpAmp = *reinterpret_cast<const float*>(weaponInfo + ampOff + 0x04);
+		const float camFov = *reinterpret_cast<const float*>(weaponInfo + ampOff + 0x08);
+		if (!std::isfinite(origShakeAmp) || origShakeAmp < -2.0f || origShakeAmp > 100.0f)
+			return false;
+		if (!std::isfinite(origExpAmp) || origExpAmp < -2.0f || origExpAmp > 100.0f)
+			return false;
+		if (!std::isfinite(camFov) || camFov < -2.0f || camFov > 180.0f)
+			return false;
+
+		return true;
+	}
+
+	void write_zero_recoil(std::uintptr_t weaponInfo, const SavedWeaponRecoil& entry)
+	{
+		if (entry.hasAccuracyBlock && is_memory_accessible(weaponInfo + entry.spreadOffset, sizeof(float) * entry.accuracyValues.size(), true))
+		{
+			float* acc = reinterpret_cast<float*>(weaponInfo + entry.spreadOffset);
+			for (std::size_t idx = 0; idx < entry.accuracyValues.size(); ++idx)
+			{
+				acc[idx] = 0.0f;
+			}
+		}
+
+		if (entry.hasShakeBlock && entry.shakeAmpOffset >= 0x10 &&
+		    is_memory_accessible(weaponInfo + entry.shakeAmpOffset - 0x10, 0x14, true))
+		{
+			*reinterpret_cast<std::uint32_t*>(weaponInfo + entry.shakeAmpOffset - 0x10) = 0; // m_recoil_shake_hash
+			*reinterpret_cast<std::uint32_t*>(weaponInfo + entry.shakeAmpOffset - 0x0C) = 0; // m_recoil_shake_hash_first_person
+			*reinterpret_cast<std::uint32_t*>(weaponInfo + entry.shakeAmpOffset - 0x08) = 0; // m_accuracy_offset_shake_hash
+			*reinterpret_cast<float*>(weaponInfo + entry.shakeAmpOffset) = 0.0f;             // m_recoil_shake_amplitude
+		}
+
+		if (entry.hasIkBlock && entry.humanNameOffset >= 0x3C &&
+		    is_memory_accessible(weaponInfo + entry.humanNameOffset - 0x3C, sizeof(float) * entry.ikValues.size(), true))
+		{
+			float* ik = reinterpret_cast<float*>(weaponInfo + entry.humanNameOffset - 0x3C);
+			for (std::size_t idx = 0; idx < entry.ikValues.size(); ++idx)
+			{
+				ik[idx] = 0.0f;
+			}
+		}
+
+		if (entry.hasSwayBlock &&
+		    is_memory_accessible(weaponInfo + entry.humanNameOffset + 0x14, sizeof(float) * entry.swayValues.size(), true))
+		{
+			float* sway = reinterpret_cast<float*>(weaponInfo + entry.humanNameOffset + 0x14);
+			for (std::size_t idx = 0; idx < entry.swayValues.size(); ++idx)
+			{
+				sway[idx] = 0.0f;
+			}
+		}
+	}
+
+	void patch_weapon_hash_no_recoil(Ped playerPed, Hash weaponHash, bool isVehicleWeapon)
+	{
+		if (weaponHash == 0 || weaponHash == kWeaponUnarmedHash)
+			return;
+
+		const std::uintptr_t weaponInfo = resolve_weapon_info(playerPed, weaponHash, isVehicleWeapon);
+		if (weaponInfo == 0)
+			return;
+
+		auto it = g_savedWeaponRecoil.find(weaponInfo);
+		if (it != g_savedWeaponRecoil.end() && it->second.weaponHash == weaponHash)
+		{
+			write_zero_recoil(weaponInfo, it->second);
+			return;
+		}
+		if (it != g_savedWeaponRecoil.end())
+		{
+			g_savedWeaponRecoil.erase(it);
+		}
+
+		SavedWeaponRecoil entry;
+		entry.weaponHash = weaponHash;
+
+		// 1) Validate & save accuracy spread + recoil bloom block (0x0074..0x0088).
+		const std::uintptr_t spreadOff = g_patternSpreadOffset != 0 ? g_patternSpreadOffset : kDefaultSpreadOffset;
+		const int clipSize = WEAPON::GET_WEAPON_CLIP_SIZE(weaponHash);
+		const float tbs = WEAPON::GET_WEAPON_TIME_BETWEEN_SHOTS(weaponHash);
+		const bool clipMatches = (clipSize > 0) &&
+		                         is_memory_accessible(weaponInfo + spreadOff - 0x04, sizeof(std::uint32_t), false) &&
+		                         (*reinterpret_cast<const std::uint32_t*>(weaponInfo + spreadOff - 0x04) == static_cast<std::uint32_t>(clipSize));
+		const bool tbsMatches = (tbs > 0.0f) &&
+		                        is_memory_accessible(weaponInfo + spreadOff + 0xC8, sizeof(float), false) &&
+		                        (std::fabs(*reinterpret_cast<const float*>(weaponInfo + spreadOff + 0xC8) - tbs) < 0.002f);
+
+		if ((clipMatches || tbsMatches || g_patternSpreadOffset != 0) &&
+		    is_memory_accessible(weaponInfo + spreadOff, sizeof(float) * entry.accuracyValues.size(), true))
+		{
+			const float* acc = reinterpret_cast<const float*>(weaponInfo + spreadOff);
+			bool allSane = true;
+			for (std::size_t idx = 0; idx < entry.accuracyValues.size(); ++idx)
+			{
+				if (!std::isfinite(acc[idx]) || acc[idx] < -10.0f || acc[idx] > 1000.0f)
+				{
+					allSane = false;
+					break;
+				}
+			}
+			if (allSane)
+			{
+				entry.hasAccuracyBlock = true;
+				entry.spreadOffset = spreadOff;
+				for (std::size_t idx = 0; idx < entry.accuracyValues.size(); ++idx)
+				{
+					entry.accuracyValues[idx] = acc[idx];
+				}
+			}
+		}
+
+		// 2) Validate & save camera recoil shake + pitch climb block (0x02E4..0x02F4).
+		const float nativeRange = isVehicleWeapon ? 0.0f : WEAPON::GET_MAX_RANGE_OF_CURRENT_PED_WEAPON(playerPed);
+		std::uintptr_t matchedAmpOff = 0;
+
+		if (g_patternShakeAmpOffset != 0)
+		{
+			if (validate_shake_block_at(weaponInfo, g_patternShakeAmpOffset, nativeRange, true))
+			{
+				matchedAmpOff = g_patternShakeAmpOffset;
+			}
+		}
+		else if (g_cachedShakeAmpOffset != 0)
+		{
+			if (validate_shake_block_at(weaponInfo, g_cachedShakeAmpOffset, nativeRange, true))
+			{
+				matchedAmpOff = g_cachedShakeAmpOffset;
+			}
+		}
+		else
+		{
+			for (std::uintptr_t candidate : kShakeAmpCandidates)
+			{
+				const bool allowFallback = (candidate == kDefaultShakeAmpOffset && entry.hasAccuracyBlock);
+				if (validate_shake_block_at(weaponInfo, candidate, nativeRange, allowFallback))
+				{
+					matchedAmpOff = candidate;
+					if (nativeRange >= 5.0f)
+					{
+						g_cachedShakeAmpOffset = candidate;
+					}
+					break;
+				}
+			}
+		}
+
+		if (matchedAmpOff != 0)
+		{
+			entry.hasShakeBlock = true;
+			entry.shakeAmpOffset = matchedAmpOff;
+			entry.recoilShakeHash = *reinterpret_cast<const std::uint32_t*>(weaponInfo + matchedAmpOff - 0x10);
+			entry.recoilShakeHashFP = *reinterpret_cast<const std::uint32_t*>(weaponInfo + matchedAmpOff - 0x0C);
+			entry.accuracyOffsetShakeHash = *reinterpret_cast<const std::uint32_t*>(weaponInfo + matchedAmpOff - 0x08);
+			entry.recoilShakeAmplitude = *reinterpret_cast<const float*>(weaponInfo + matchedAmpOff);
+		}
+
+		// 3 & 4) Validate & save IK gun recoil displacement (0x0580..0x058C) and
+		// aiming/firing breathing & lean sway (0x05D0..0x05EC) anchored on m_human_name_hash (0x05BC).
+		const std::uintptr_t humanNameOff = g_patternHumanNameOffset != 0 ? g_patternHumanNameOffset : kDefaultHumanNameHashOffset;
+		if (humanNameOff >= 0x3C && is_memory_accessible(weaponInfo + humanNameOff - 0x3C, 0x70, true))
+		{
+			const float reticuleScale = *reinterpret_cast<const float*>(weaponInfo + humanNameOff - 0x14);
+			bool hudStatsSane = std::isfinite(reticuleScale) && reticuleScale >= -2.0f && reticuleScale <= 20.0f;
+			if (hudStatsSane)
+			{
+				const std::int8_t* hudStats = reinterpret_cast<const std::int8_t*>(weaponInfo + humanNameOff + 0x0D);
+				for (int idx = 0; idx < 5; ++idx)
+				{
+					if (hudStats[idx] < -1 || hudStats[idx] > 100)
+					{
+						hudStatsSane = false;
+						break;
+					}
+				}
+			}
+
+			if (hudStatsSane)
+			{
+				entry.humanNameOffset = humanNameOff;
+
+				const float* ik = reinterpret_cast<const float*>(weaponInfo + humanNameOff - 0x3C);
+				bool ikSane = true;
+				for (std::size_t idx = 0; idx < entry.ikValues.size(); ++idx)
+				{
+					if (!std::isfinite(ik[idx]) || ik[idx] < -10.0f || ik[idx] > 10.0f)
+					{
+						ikSane = false;
+						break;
+					}
+				}
+				if (ikSane)
+				{
+					entry.hasIkBlock = true;
+					for (std::size_t idx = 0; idx < entry.ikValues.size(); ++idx)
+					{
+						entry.ikValues[idx] = ik[idx];
+					}
+				}
+
+				const float* sway = reinterpret_cast<const float*>(weaponInfo + humanNameOff + 0x14);
+				bool swaySane = true;
+				for (std::size_t idx = 0; idx < entry.swayValues.size(); ++idx)
+				{
+					if (!std::isfinite(sway[idx]) || sway[idx] < -10.0f || sway[idx] > 10.0f)
+					{
+						swaySane = false;
+						break;
+					}
+				}
+				if (swaySane)
+				{
+					entry.hasSwayBlock = true;
+					for (std::size_t idx = 0; idx < entry.swayValues.size(); ++idx)
+					{
+						entry.swayValues[idx] = sway[idx];
+					}
+				}
+			}
+		}
+
+		if (entry.hasAccuracyBlock || entry.hasShakeBlock || entry.hasIkBlock || entry.hasSwayBlock)
+		{
+			if (!g_loggedFirstPatchDiag)
+			{
+				std::ostringstream ss;
+				ss << "[NoRecoil] Patched weapon 0x" << std::hex << std::uppercase << weaponHash
+				   << " (acc=" << (entry.hasAccuracyBlock ? 1 : 0) << "@0x" << entry.spreadOffset
+				   << ", shake=" << (entry.hasShakeBlock ? 1 : 0) << "@0x" << entry.shakeAmpOffset
+				   << ", ik=" << (entry.hasIkBlock ? 1 : 0)
+				   << ", sway=" << (entry.hasSwayBlock ? 1 : 0)
+				   << "@0x" << entry.humanNameOffset << ")";
+				write_text_to_log_file(ss.str());
+				g_loggedFirstPatchDiag = true;
+			}
+			g_savedWeaponRecoil.emplace(weaponInfo, entry);
+			write_zero_recoil(weaponInfo, entry);
+		}
+	}
+
+	void apply_no_recoil_to_current_weapon(Ped playerPed)
+	{
+		Hash handWeapon = 0;
+		if (!WEAPON::GET_CURRENT_PED_WEAPON(playerPed, &handWeapon, TRUE) || handWeapon == 0)
+		{
+			handWeapon = WEAPON::GET_SELECTED_PED_WEAPON(playerPed);
+		}
+		if (handWeapon != 0 && handWeapon != kWeaponUnarmedHash && WEAPON::IS_WEAPON_VALID(handWeapon))
+		{
+			patch_weapon_hash_no_recoil(playerPed, handWeapon, false);
+		}
+
+		if (PED::IS_PED_IN_ANY_VEHICLE(playerPed, FALSE))
+		{
+			Hash vehWeapon = 0;
+			if (WEAPON::GET_CURRENT_PED_VEHICLE_WEAPON(playerPed, &vehWeapon) && vehWeapon != 0 && vehWeapon != kWeaponUnarmedHash)
+			{
+				patch_weapon_hash_no_recoil(playerPed, vehWeapon, true);
+			}
+		}
+
+		// Native supplement: cancels any residual firing/aiming camera shake immediately.
+		const bool isAiming = PLAYER::IS_PLAYER_FREE_AIMING(PLAYER::PLAYER_ID()) || CAMERA::IS_AIM_CAM_ACTIVE();
+		if (PED::IS_PED_SHOOTING(playerPed) || (isAiming && CAMERA::IS_GAMEPLAY_CAM_SHAKING()))
+		{
+			CAMERA::STOP_GAMEPLAY_CAM_SHAKING(TRUE);
+		}
+	}
+}
+
+void restore_all_weapon_recoil()
+{
+	for (const auto& pair : g_savedWeaponRecoil)
+	{
+		const std::uintptr_t weaponInfo = pair.first;
+		const SavedWeaponRecoil& entry = pair.second;
+
+		if (!is_memory_accessible(weaponInfo + kWeaponInfoNameHashOffset, sizeof(Hash), false))
+			continue;
+		if (*reinterpret_cast<const Hash*>(weaponInfo + kWeaponInfoNameHashOffset) != entry.weaponHash)
+			continue;
+
+		if (entry.hasAccuracyBlock && is_memory_accessible(weaponInfo + entry.spreadOffset, sizeof(float) * entry.accuracyValues.size(), true))
+		{
+			float* acc = reinterpret_cast<float*>(weaponInfo + entry.spreadOffset);
+			for (std::size_t idx = 0; idx < entry.accuracyValues.size(); ++idx)
+			{
+				acc[idx] = entry.accuracyValues[idx];
+			}
+		}
+
+		if (entry.hasShakeBlock && entry.shakeAmpOffset >= 0x10 &&
+		    is_memory_accessible(weaponInfo + entry.shakeAmpOffset - 0x10, 0x14, true))
+		{
+			*reinterpret_cast<std::uint32_t*>(weaponInfo + entry.shakeAmpOffset - 0x10) = entry.recoilShakeHash;
+			*reinterpret_cast<std::uint32_t*>(weaponInfo + entry.shakeAmpOffset - 0x0C) = entry.recoilShakeHashFP;
+			*reinterpret_cast<std::uint32_t*>(weaponInfo + entry.shakeAmpOffset - 0x08) = entry.accuracyOffsetShakeHash;
+			*reinterpret_cast<float*>(weaponInfo + entry.shakeAmpOffset) = entry.recoilShakeAmplitude;
+		}
+
+		if (entry.hasIkBlock && entry.humanNameOffset >= 0x3C &&
+		    is_memory_accessible(weaponInfo + entry.humanNameOffset - 0x3C, sizeof(float) * entry.ikValues.size(), true))
+		{
+			float* ik = reinterpret_cast<float*>(weaponInfo + entry.humanNameOffset - 0x3C);
+			for (std::size_t idx = 0; idx < entry.ikValues.size(); ++idx)
+			{
+				ik[idx] = entry.ikValues[idx];
+			}
+		}
+
+		if (entry.hasSwayBlock &&
+		    is_memory_accessible(weaponInfo + entry.humanNameOffset + 0x14, sizeof(float) * entry.swayValues.size(), true))
+		{
+			float* sway = reinterpret_cast<float*>(weaponInfo + entry.humanNameOffset + 0x14);
+			for (std::size_t idx = 0; idx < entry.swayValues.size(); ++idx)
+			{
+				sway[idx] = entry.swayValues[idx];
+			}
+		}
+	}
+	g_savedWeaponRecoil.clear();
+}
 
 /* Begin Gravity Gun related code */
 
@@ -2120,6 +2939,13 @@ bool process_weapon_menu(){
 	menuItems.push_back(listItem);
 
 	toggleItem = new ToggleMenuItem<int>();
+	toggleItem->caption = tr("WeaponMenu.NoRecoil", "No Recoil");
+	toggleItem->value = i++;
+	toggleItem->toggleValue = &featureWeaponNoRecoil.enabled;
+	toggleItem->toggleValueUpdated = &featureWeaponNoRecoil.updated;
+	menuItems.push_back(toggleItem);
+
+	toggleItem = new ToggleMenuItem<int>();
 	toggleItem->caption = tr("WeaponMenu.FireAmmo", "Fire Ammo");
 	toggleItem->value = i++;
 	toggleItem->toggleValue = &featureWeaponFireAmmo;
@@ -2285,12 +3111,16 @@ void reset_weapon_globals(){
 	featurePunchFists =
 	featurePlayerMelee = true;
 	
+	restore_all_weapon_recoil();
+
 	featureWeaponInfiniteAmmo =
 		featureWeaponInfiniteParachutes.enabled =
 		featureWeaponInfiniteParachutes.updated =
 		featureWeaponNoParachutes.enabled =
 		featureWeaponNoParachutes.updated =
 		featureWeaponNoReload =
+		featureWeaponNoRecoil.enabled =
+		featureWeaponNoRecoil.updated =
 		featureCopTakeWeapon =
 		featureWeaponFireAmmo =
 		featureWeaponExplosiveAmmo =
@@ -2584,6 +3414,17 @@ void update_weapon_features(BOOL bPlayerExists, Player player){
 	// Weapon No Reload
 	if(bPlayerExists){
 		WEAPON::SET_PED_INFINITE_AMMO_CLIP(playerPed, featureWeaponNoReload);
+	}
+
+	// No Recoil
+	if (featureWeaponNoRecoil.updated) {
+		if (!featureWeaponNoRecoil.enabled) {
+			restore_all_weapon_recoil();
+		}
+		featureWeaponNoRecoil.updated = false;
+	}
+	if (bPlayerExists && featureWeaponNoRecoil.enabled) {
+		apply_no_recoil_to_current_weapon(playerPed);
 	}
 	
 	// No Reticle
@@ -3599,6 +4440,7 @@ void add_weapon_feature_enablements(std::vector<FeatureEnabledLocalDefinition>* 
 	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponInfiniteParachutes", &featureWeaponInfiniteParachutes.enabled, &featureWeaponInfiniteParachutes.updated });
 	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponNoParachutes", &featureWeaponNoParachutes.enabled, &featureWeaponNoParachutes.updated });
 	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponNoReload", &featureWeaponNoReload});
+	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponNoRecoil", &featureWeaponNoRecoil.enabled, &featureWeaponNoRecoil.updated});
 	results->push_back(FeatureEnabledLocalDefinition{"featureCopTakeWeapon", &featureCopTakeWeapon });
 	results->push_back(FeatureEnabledLocalDefinition{"featureGravityGun", &featureGravityGun});
 	results->push_back(FeatureEnabledLocalDefinition{"featureEnhancedWeaponCustomisation", &featureEnhancedWeaponCustomisation});

@@ -6,6 +6,8 @@ http://dev-c.com
 It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Sondai SMith and fellow contributors 2015
+
+Modified 2026-12-01: Added declaration for No Recoil feature.
 */
 
 #pragma once
@@ -1225,3 +1227,5 @@ void fire_mode_hotkey();
 void add_all_weapons_attachments(Ped choice);
 
 extern Ped equip_ped;
+
+void restore_all_weapon_recoil();

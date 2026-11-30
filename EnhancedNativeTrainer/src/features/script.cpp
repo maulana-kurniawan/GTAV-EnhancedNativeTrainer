@@ -6,6 +6,8 @@ http://dev-c.com
 It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Rob Pridham and fellow contributors 2015
+
+Modified 2026-12-01: Added No Recoil unload cleanup in ScriptTidyUp().
 */
 
 /*
@@ -2796,6 +2798,8 @@ void ScriptTidyUp(){
 		// be jumping into memory that's about to be unmapped.
 		ENT::ScriptNativeHook::UnhookAll();
 		write_text_to_log_file("Removed script native hooks");
+
+		restore_all_weapon_recoil();
 
 		save_settings();
 		write_text_to_log_file("Saved settings");

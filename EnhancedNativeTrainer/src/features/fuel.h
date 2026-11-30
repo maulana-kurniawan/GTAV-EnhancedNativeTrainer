@@ -1,8 +1,22 @@
+/*
+Part of the Enhanced Native Trainer project.
+https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
+
+Modified 2026-12-01: Exposed shared get_entity_address() helper for dual-game entity pointer lookup.
+*/
+
 #pragma once
+
+#include <cstdint>
 
 //static float get_vehicle_fuel_level(Vehicle vehicle);
 static void set_vehicle_fuel_level(Vehicle vehicle, int fuelOffset, float fuelValue);
 static BYTE* GetAddress(Vehicle handle);
+
+// Resolves any script entity handle (Vehicle, Ped, Object) to its raw engine
+// entity pointer using the dual-game (Legacy/Enhanced) resolver in fuel.cpp.
+// Returns 0 if the resolver pattern didn't match or the handle is invalid.
+std::uintptr_t get_entity_address(Entity handle);
 
 extern bool featureFuel;
 extern bool featureFuelGauge;
