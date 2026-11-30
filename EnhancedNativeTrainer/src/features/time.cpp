@@ -6,9 +6,13 @@ http://dev-c.com
 It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Rob Pridham and fellow contributors 2015
+
+Modified 2026-12-01: Integrated Weapons "Slow Motion On Aiming" into centralized timescale
+handling and fixed aiming slow-mo timescale reset/overflow edge cases.
 */
 #include "time.h"
 #include "vehicles.h"
+#include "weapons.h"
 #include "hotkeys.h"
 #include "propplacement.h"
 #include <iomanip>
@@ -66,7 +70,8 @@ const int DEFAULT_TIME_FLOW_RATE = 10;
 
 const int DEFAULT_HOTKEY_FLOW_RATE = 10;
 
-const int TIME_TO_SLOW_AIM = 2000;
+const ULONGLONG TIME_TO_SLOW_AIM = 2000;
+const ULONGLONG TIME_TO_SLOW_AIM_WEAPON = 250;
 
 std::vector<float> VEH_S;
 std::vector<Vehicle> VEH_CURR;
@@ -94,9 +99,31 @@ int activeLineIndexTime = 0;
 
 float timeFactor = 1000.0f / TIME_FLOW_RATE_VALUES.at(timeFlowRateIndex.value);
 
-int timeSinceAimingBegan = 0;
+ULONGLONG timeSinceAimingBegan = 0;
 
-bool weHaveChangedTimeScale;
+bool weHaveChangedTimeScale = false;
+
+static bool is_player_aiming_weapon(Player player){
+	if(!PLAYER::IS_PLAYER_CONTROL_ON(player) || CUTSCENE::IS_CUTSCENE_PLAYING() || HUD::IS_PAUSE_MENU_ACTIVE()){
+		return false;
+	}
+	Ped playerPed = PLAYER::PLAYER_PED_ID();
+	if(!ENTITY::DOES_ENTITY_EXIST(playerPed)){
+		return false;
+	}
+
+	bool hasRangedWeapon = WEAPON::IS_PED_ARMED(playerPed, 6) != FALSE; // firearms (4) | explosives/thrown (2)
+	bool inVehicle = PED::IS_PED_IN_ANY_VEHICLE(playerPed, FALSE) != FALSE;
+	Hash vehWeapon = 0;
+	bool hasVehicleWeapon = inVehicle && (WEAPON::GET_CURRENT_PED_VEHICLE_WEAPON(playerPed, &vehWeapon) != FALSE);
+	if(!hasRangedWeapon && !hasVehicleWeapon){
+		return false;
+	}
+
+	return PLAYER::IS_PLAYER_FREE_AIMING(player) ||
+	       PLAYER::IS_PLAYER_TARGETTING_ANYTHING(player) ||
+	       CAMERA::IS_AIM_CAM_ACTIVE();
+}
 
 float quadratic_time_transition(float start, float end, float progress){
 	//The quadratic stuff
@@ -830,58 +857,68 @@ void update_time_features(Player player){
 		}
 	}
 
+	bool weaponSlowMoAimActive = featureWeaponSlowMoAiming && is_player_aiming_weapon(player);
+	bool timeMenuSlowAimActive = !weaponSlowMoAimActive &&
+	                             (timeSpeedIndexWhileAiming != DEFAULT_TIME_SPEED) &&
+	                             PLAYER::IS_PLAYER_FREE_AIMING(player) &&
+	                             PLAYER::IS_PLAYER_CONTROL_ON(player) &&
+	                             slow_aim == true;
+
 	if((is_in_airbrake_mode() && is_airbrake_frozen_time()) || (is_in_prop_placement_mode() && is_prop_placement_frozen_time())){
 		MISC::SET_TIME_SCALE(0.0f);
 		weHaveChangedTimeScale = true;
+		timeSinceAimingBegan = 0;
 	}
 	else if(PAD::IS_CONTROL_PRESSED(0, 19) || PLAYER::IS_PLAYER_DEAD(PLAYER::PLAYER_ID())){
 		//do nothing so the game chooses the speed for us
+		timeSinceAimingBegan = 0;
 	}
 	else if(is_hotkey_held_normal_speed()){
 		MISC::SET_TIME_SCALE(1.0f);
 		weHaveChangedTimeScale = true;
+		timeSinceAimingBegan = 0;
 	}
 	else if(is_hotkey_held_slow_mo()){
 		MISC::SET_TIME_SCALE(0.0f);
 		weHaveChangedTimeScale = true;
+		timeSinceAimingBegan = 0;
 	}
 	else if (is_hotkey_held_half_normal_speed()){
 		MISC::SET_TIME_SCALE(0.4f);
 		weHaveChangedTimeScale = true;
+		timeSinceAimingBegan = 0;
 	}
 	else if (!HotkeyFlowRateLocked && HotkeyFlowRateIndex != DEFAULT_HOTKEY_FLOW_RATE && PLAYER::IS_PLAYER_CONTROL_ON(player) && !PLAYER::IS_PLAYER_DEAD(PLAYER::PLAYER_ID())) { // toggle game speed via hotkey
 		MISC::SET_TIME_SCALE(TIME_SPEED_VALUES.at(HotkeyFlowRateIndex));
 		weHaveChangedTimeScale = true;
+		timeSinceAimingBegan = 0;
 	}
-	else if(PLAYER::IS_PLAYER_FREE_AIMING(player) && PLAYER::IS_PLAYER_CONTROL_ON(player) && slow_aim == true){
+	else if(weaponSlowMoAimActive || timeMenuSlowAimActive){
+		const ULONGLONG now = GetTickCount64();
 		if(timeSinceAimingBegan == 0){
-			timeSinceAimingBegan = GetTickCount();
-		} else{ // this must fix a bug when the game stayed slow even when not aiming
-			MISC::SET_TIME_SCALE(1.0f);
-			weHaveChangedTimeScale = true;
+			timeSinceAimingBegan = now;
 		}
 
-		if((GetTickCount() - timeSinceAimingBegan) < TIME_TO_SLOW_AIM){
-			float fullSpeedTime = weHaveChangedTimeScale ? TIME_SPEED_VALUES.at(timeSpeedIndex) : 1.0f;
-			float targetTime = TIME_SPEED_VALUES.at(timeSpeedIndexWhileAiming);
+		const ULONGLONG transitionMs = weaponSlowMoAimActive ? TIME_TO_SLOW_AIM_WEAPON : TIME_TO_SLOW_AIM;
+		const float targetTime = weaponSlowMoAimActive ? get_weapon_slowmo_aim_speed() : TIME_SPEED_VALUES.at(timeSpeedIndexWhileAiming);
+		const ULONGLONG elapsed = now - timeSinceAimingBegan;
 
-			float progress = ((float) (GetTickCount() - timeSinceAimingBegan) / TIME_TO_SLOW_AIM);
-
-			float rate = quadratic_time_transition(fullSpeedTime, targetTime, progress);
-
+		if(elapsed < transitionMs){
+			const float progress = static_cast<float>(elapsed) / static_cast<float>(transitionMs);
+			const float rate = quadratic_time_transition(1.0f, targetTime, progress);
 			MISC::SET_TIME_SCALE(rate);
 		}
 		else{
-			MISC::SET_TIME_SCALE(TIME_SPEED_VALUES.at(timeSpeedIndexWhileAiming));
-			weHaveChangedTimeScale = true;
+			MISC::SET_TIME_SCALE(targetTime);
 		}
+		weHaveChangedTimeScale = true;
 	}
 	else if(weHaveChangedTimeScale){
 		MISC::SET_TIME_SCALE(1.0f);
 		weHaveChangedTimeScale = false;
+		timeSinceAimingBegan = 0;
 	}
-
-	if(timeSinceAimingBegan > 0 && !(PLAYER::IS_PLAYER_FREE_AIMING(player) && PLAYER::IS_PLAYER_CONTROL_ON(player))){
+	else if(timeSinceAimingBegan > 0){
 		timeSinceAimingBegan = 0;
 	}
 

@@ -8,7 +8,7 @@ https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Sondai Smith and fellow contributors 2015
 
 Modified 2026-12-01: Added No Recoil (validated CWeaponInfo patch + restore + native fallback)
-in Weapon Options.
+and Slow Motion On Aiming toggle & speed selector in Weapon Options.
 */
 
 #include "script.h"
@@ -100,6 +100,7 @@ ToggleFeature featureWeaponInfiniteParachutes{false, false};
 ToggleFeature featureWeaponNoParachutes{false, false};
 bool featureWeaponNoReload = false;
 ToggleFeature featureWeaponNoRecoil{false, false};
+bool featureWeaponSlowMoAiming = false;
 bool featureCopTakeWeapon = false;
 bool featureWeaponFireAmmo = false;
 bool featureWeaponExplosiveAmmo = false;
@@ -286,6 +287,23 @@ int WeaponsFireModeIndex = 0;
 // No Reticle
 const std::vector<std::string> WEAPONS_NORETICLE_CAPTIONS{ "OFF", "Always", "For First Person Mode Only" };
 int WeaponsNoReticle = 0;
+
+// Slow Motion On Aiming Speed
+constexpr Option<float> WEAPONS_SLOWMO_AIM_OPTIONS[] = {
+	{ "0.1x", 0.1f },
+	{ "0.2x", 0.2f },
+	{ "0.3x", 0.3f },
+	{ "0.4x", 0.4f },
+	{ "0.5x", 0.5f },
+	{ "0.6x", 0.6f },
+	{ "0.7x", 0.7f },
+	{ "0.8x", 0.8f },
+	{ "0.9x", 0.9f }
+};
+const std::vector<std::string> WEAPONS_SLOWMO_AIM_CAPTIONS = captionsOf(WEAPONS_SLOWMO_AIM_OPTIONS);
+const std::vector<float> WEAPONS_SLOWMO_AIM_VALUES = valuesOf(WEAPONS_SLOWMO_AIM_OPTIONS);
+constexpr int DEFAULT_WEAPON_SLOWMO_AIM_SPEED = 2; // 0.3x
+int WeaponSlowMoAimSpeedIndex = DEFAULT_WEAPON_SLOWMO_AIM_SPEED;
 
 // Load Saved Weapons Automatically
 const std::vector<std::string> WEAPONS_SAVED_LOAD_CAPTIONS{ "OFF", "Add To Inventory", "Saved Weapons Only" };
@@ -1098,6 +1116,13 @@ void restore_all_weapon_recoil()
 		}
 	}
 	g_savedWeaponRecoil.clear();
+}
+
+float get_weapon_slowmo_aim_speed()
+{
+	if (WeaponSlowMoAimSpeedIndex < 0 || WeaponSlowMoAimSpeedIndex >= static_cast<int>(WEAPONS_SLOWMO_AIM_VALUES.size()))
+		return WEAPONS_SLOWMO_AIM_VALUES.at(DEFAULT_WEAPON_SLOWMO_AIM_SPEED);
+	return WEAPONS_SLOWMO_AIM_VALUES.at(WeaponSlowMoAimSpeedIndex);
 }
 
 /* Begin Gravity Gun related code */
@@ -2205,6 +2230,13 @@ void onchange_weapon_no_reticle_modifier(int value, SelectFromListMenuItem* sour
 	WeaponsNoReticle = value;
 }
 
+void onchange_weapon_slowmo_aim_speed(int value, SelectFromListMenuItem* source) {
+	WeaponSlowMoAimSpeedIndex = value;
+	if (value >= 0 && value < static_cast<int>(WEAPONS_SLOWMO_AIM_CAPTIONS.size())) {
+		set_status_text(tr("WeaponMenu.SlowMotionOnAimingSpeedPrefix", "Slow motion on aiming speed: ") + WEAPONS_SLOWMO_AIM_CAPTIONS.at(value));
+	}
+}
+
 void onchange_weapon_load_saved_modifier(int value, SelectFromListMenuItem* source) {
 	WeaponsSavedLoad = value;
 }
@@ -2946,6 +2978,19 @@ bool process_weapon_menu(){
 	menuItems.push_back(toggleItem);
 
 	toggleItem = new ToggleMenuItem<int>();
+	toggleItem->caption = tr("WeaponMenu.SlowMotionOnAiming", "Slow Motion On Aiming");
+	toggleItem->value = i++;
+	toggleItem->toggleValue = &featureWeaponSlowMoAiming;
+	toggleItem->toggleValueUpdated = NULL;
+	menuItems.push_back(toggleItem);
+
+	listItem = new SelectFromListMenuItem(&WEAPONS_SLOWMO_AIM_CAPTIONS, onchange_weapon_slowmo_aim_speed);
+	listItem->wrap = false;
+	listItem->caption = tr("WeaponMenu.SlowMotionOnAimingSpeed", "Slow Motion On Aiming Speed");
+	listItem->value = WeaponSlowMoAimSpeedIndex;
+	menuItems.push_back(listItem);
+
+	toggleItem = new ToggleMenuItem<int>();
 	toggleItem->caption = tr("WeaponMenu.FireAmmo", "Fire Ammo");
 	toggleItem->value = i++;
 	toggleItem->toggleValue = &featureWeaponFireAmmo;
@@ -3090,6 +3135,7 @@ void reset_weapon_globals(){
 	CopAlarmIndex = 1;
 
 	WeaponsNoReticle = 0;
+	WeaponSlowMoAimSpeedIndex = DEFAULT_WEAPON_SLOWMO_AIM_SPEED;
 	WeaponsSavedLoad = 0;
 
 	ChancePoliceCallingIndex = 5;
@@ -3121,6 +3167,7 @@ void reset_weapon_globals(){
 		featureWeaponNoReload =
 		featureWeaponNoRecoil.enabled =
 		featureWeaponNoRecoil.updated =
+		featureWeaponSlowMoAiming =
 		featureCopTakeWeapon =
 		featureWeaponFireAmmo =
 		featureWeaponExplosiveAmmo =
@@ -4441,6 +4488,7 @@ void add_weapon_feature_enablements(std::vector<FeatureEnabledLocalDefinition>* 
 	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponNoParachutes", &featureWeaponNoParachutes.enabled, &featureWeaponNoParachutes.updated });
 	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponNoReload", &featureWeaponNoReload});
 	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponNoRecoil", &featureWeaponNoRecoil.enabled, &featureWeaponNoRecoil.updated});
+	results->push_back(FeatureEnabledLocalDefinition{"featureWeaponSlowMoAiming", &featureWeaponSlowMoAiming});
 	results->push_back(FeatureEnabledLocalDefinition{"featureCopTakeWeapon", &featureCopTakeWeapon });
 	results->push_back(FeatureEnabledLocalDefinition{"featureGravityGun", &featureGravityGun});
 	results->push_back(FeatureEnabledLocalDefinition{"featureEnhancedWeaponCustomisation", &featureEnhancedWeaponCustomisation});
@@ -4473,6 +4521,7 @@ void add_weapon_feature_enablements2(std::vector<StringPairSettingDBRow>* result
 	results->push_back(StringPairSettingDBRow{ "CopCurrArmedIndex", std::to_string(CopCurrArmedIndex) });
 	results->push_back(StringPairSettingDBRow{ "VehCurrWeaponIndex", std::to_string(VehCurrWeaponIndex) });
 	results->push_back(StringPairSettingDBRow{ "WeaponsNoReticle", std::to_string(WeaponsNoReticle) });
+	results->push_back(StringPairSettingDBRow{ "WeaponSlowMoAimSpeedIndex", std::to_string(WeaponSlowMoAimSpeedIndex) });
 	results->push_back(StringPairSettingDBRow{ "WeaponsSavedLoad", std::to_string(WeaponsSavedLoad) });
 	results->push_back(StringPairSettingDBRow{ "CopAlarmIndex", std::to_string(CopAlarmIndex) });
 	results->push_back(StringPairSettingDBRow{ "ChancePoliceCallingIndex", std::to_string(ChancePoliceCallingIndex) });
@@ -4513,6 +4562,12 @@ void handle_generic_settings_weapons(std::vector<StringPairSettingDBRow>* settin
 		}
 		else if (setting.name.compare("WeaponsNoReticle") == 0) {
 			WeaponsNoReticle = stoi(setting.value);
+		}
+		else if (setting.name.compare("WeaponSlowMoAimSpeedIndex") == 0) {
+			int loadedIndex = stoi(setting.value);
+			if (loadedIndex >= 0 && loadedIndex < static_cast<int>(WEAPONS_SLOWMO_AIM_VALUES.size())) {
+				WeaponSlowMoAimSpeedIndex = loadedIndex;
+			}
 		}
 		else if (setting.name.compare("WeaponsSavedLoad") == 0) {
 			WeaponsSavedLoad = stoi(setting.value);

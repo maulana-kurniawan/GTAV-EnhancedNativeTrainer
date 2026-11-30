@@ -7,7 +7,7 @@ It is now part of the Enhanced Native Trainer project.
 https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer
 (C) Sondai SMith and fellow contributors 2015
 
-Modified 2026-12-01: Added declaration for No Recoil feature.
+Modified 2026-12-01: Added declarations for No Recoil and Slow Motion On Aiming features.
 */
 
 #pragma once
@@ -1164,6 +1164,8 @@ void onchange_vehicle_weapon_modifier(int value, SelectFromListMenuItem* source)
 
 void onchange_weapon_no_reticle_modifier(int value, SelectFromListMenuItem* source);
 
+void onchange_weapon_slowmo_aim_speed(int value, SelectFromListMenuItem* source);
+
 void onchange_weapon_load_saved_modifier(int value, SelectFromListMenuItem* source);
 
 void onchange_cop_alarm_index(int value, SelectFromListMenuItem* source);
@@ -1227,5 +1229,9 @@ void fire_mode_hotkey();
 void add_all_weapons_attachments(Ped choice);
 
 extern Ped equip_ped;
+
+extern bool featureWeaponSlowMoAiming;
+
+float get_weapon_slowmo_aim_speed();
 
 void restore_all_weapon_recoil();
