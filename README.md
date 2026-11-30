@@ -1,4 +1,46 @@
-# GTA V Enhanced Native Trainer
+# GTA V Enhanced Native Trainer (Modified Fork)
+
+> [!WARNING]
+> **Vibe-Coded Program — Use at Your Own Risk**
+>
+> The modifications in this fork were developed as a **vibe-coded program** (**Assisted with Gemini 4 Neon (Extra High)**). While the binary compiles cleanly and includes runtime safety checks, changes have not been audited or tested to the same standard as upstream releases. Back up your GTA V save files and `ent.db` before using, and **do not use in GTA Online**.
+>
+> Per the **GNU General Public License v2.0** ([LICENSE.md](LICENSE.md), Sections 11–12), this program is distributed **"AS IS" WITHOUT WARRANTY OF ANY KIND**.
+
+## Upstream Attribution & GPLv2 Compliance
+
+- **Upstream repository:** [FIying-Scotsman/GTAV-EnhancedNativeTrainer](https://github.com/FIying-Scotsman/GTAV-EnhancedNativeTrainer) (branched from commit `cc30a4f5`, 2026-10-01), itself derived from [gtav-ent/GTAV-EnhancedNativeTrainer](https://github.com/gtav-ent/GTAV-EnhancedNativeTrainer) and Alexander Blade's Script Hook V SDK sample.
+- **License:** [GNU General Public License v2.0 (GPLv2)](LICENSE.md). All modifications in this fork remain licensed under GPLv2, complete corresponding source code is included in this repository, and all modified source/config files carry dated modification notices in accordance with GPLv2 Section 2(a).
+- **Development disclosure:** Fork modifications were **Assisted with Gemini 4 Neon (Extra High)**.
+
+## Changes from Upstream (`2026-12-01`)
+
+1. **Default Main Menu Hotkey Changed (`F4` -> `F5`)**
+   - Changed the default `toggle_main_menu` key from `VK_F4` to `VK_F5` in both the compiled default (`EnhancedNativeTrainer/src/io/config_io.cpp`) and the bundled configuration template (`EnhancedNativeTrainer/Documents/ent-config.xml`).
+   - *Note:* If you already have an existing `Enhanced Native Trainer\ent-config.xml` in your GTA V directory, update `toggle_main_menu` to `VK_F5` (or replace it with the updated `ent-config.xml`) so the old file doesn't override the new default.
+
+2. **Weapons -> No Recoil** (`EnhancedNativeTrainer/src/features/weapons.h`, `weapons.cpp`, `fuel.h`, `fuel.cpp`, `script.cpp`)
+   - Added a **No Recoil** toggle under **Weapons** (`WeaponMenu.NoRecoil`), persisted in `ent.db` and reset by **Reset All Settings**.
+   - Resolves the player's active `CPedWeaponManager -> CWeaponInfo` via the dual-game (Legacy & Enhanced) entity address resolver (`get_entity_address`) with runtime memory-accessibility (`VirtualQuery`) and native anchor validation (`NameHash`, `ModelHash`, `ClipSize`, `TimeBetweenShots`, `WeaponRange`), zeroing recoil bloom (`RecoilAccuracyMax`) and third/first-person camera recoil shake (`RecoilShakeHash`, `RecoilShakeHashFirstPerson`, `RecoilShakeAmplitude`), with a native `CAMERA::STOP_GAMEPLAY_CAM_SHAKING` fallback while firing.
+   - Saves original values per weapon and automatically restores them when toggled off, on **Reset All Settings**, or when the trainer unloads (`ScriptTidyUp`).
+
+3. **Weapons -> Slow Motion On Aiming** (`EnhancedNativeTrainer/src/features/weapons.h`, `weapons.cpp`, `time.cpp`)
+   - Added a **Slow Motion On Aiming** toggle (`WeaponMenu.SlowMotionOnAiming`) and **Slow Motion On Aiming Speed** selector (`0.1x`–`0.9x`, default `0.3x`, `WeaponMenu.SlowMotionOnAimingSpeed`) under **Weapons**, persisted in `ent.db`.
+   - Integrated into the centralized timescale loop in `time.cpp` with a 250 ms smooth quadratic ramp, supporting free-aim, controller aim-assist lock-on, first-person ADS, sniper scope, and vehicle weapons while ignoring unarmed/melee/cutscenes/pause menu, and cleanly restoring `1.0x` speed on aim release.
+   - Also fixed `time.cpp`'s existing aiming timescale tick-overflow and frame-1 reset edge cases so it stays compatible with **Time -> Time Settings -> Game Speed While Aiming**.
+
+4. **Player -> Stats Editor** (`EnhancedNativeTrainer/src/features/script.h`, `script.cpp`)
+   - Added a **Stats Editor** submenu under **Player Options** (`MainMenu.StatsEditor`) supporting:
+     - **Character** selector (`Current Character`, `Michael`, `Franklin`, `Trevor`) with live stat readout.
+     - **Max All Stats** (sets all 8 ability stats of the selected character to `100%`).
+     - **Max All Characters' Stats** (sets all 8 ability stats for Michael, Franklin, and Trevor to `100%`).
+     - **Reset All Stats (0%)** (resets all 8 ability stats of the selected character to `0%`).
+     - **Max Single Stat** submenu (one-click `100%` for any individual stat).
+     - Individual per-stat sliders (`0%`–`100%` in `5%` steps, wrapping) for **Special Ability**, **Stamina**, **Shooting**, **Strength**, **Stealth**, **Flying**, **Driving**, and **Lung Capacity**.
+
+---
+
+## Original Upstream README
 
 GTA V PC Enhanced Native Trainer, building on Alexander Blade's original sample.
 
