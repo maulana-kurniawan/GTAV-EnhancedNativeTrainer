@@ -1,0 +1,218 @@
+# Release workflow for Enhanced Native Trainer (GTA V Legacy & Enhanced)
+name: Release Build
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing Git tag to build and release (e.g. v58.1 or 58.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  SOLUTION_FILE_PATH: ./EnhancedNativeTrainer.sln
+  BUILD_CONFIGURATION: Release
+
+jobs:
+  release:
+    name: Build & Publish Enhanced Native Trainer Release (x64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Resolve version from tag
+        id: version
+        shell: pwsh
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = ($env:RAW_TAG -replace '^refs/tags/', '').Trim()
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Error: Tag cannot be empty."
+          }
+
+          if ($tag -notmatch '^v?[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$') {
+            throw "Error: Tag '$tag' does not follow [v]MAJOR.MINOR[.PATCH][-prerelease] format."
+          }
+
+          $versionName = $tag -replace '^v', ''
+          $isPrerelease = if ($versionName -match '-') { 'true' } else { 'false' }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$versionName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          Write-Host "Resolved release: tag=$tag version=$versionName prerelease=$isPrerelease"
+
+      - name: Extract release notes from CHANGELOG.md
+        id: changelog
+        shell: pwsh
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $ver = $env:VERSION_NAME
+          $changelogPath = "CHANGELOG.md"
+          $notesPath = "release_notes.md"
+
+          function Extract-Section([string]$text, [string[]]$candidates) {
+            $lines = $text -split "`r?`n"
+            $collecting = $false
+            $collected = [System.Collections.Generic.List[string]]::new()
+            foreach ($line in $lines) {
+              if ($line.Trim() -match '^##\s+\[?v?([^\]\s]+)\]?') {
+                if ($collecting) { break }
+                $headingKey = $Matches[1].Trim()
+                if ($candidates -contains $headingKey) {
+                  $collecting = $true
+                  continue
+                }
+              } elseif ($collecting) {
+                $collected.Add($line)
+              }
+            }
+            return ($collected -join "`n").Trim()
+          }
+
+          function Extract-FirstSection([string]$text) {
+            $lines = $text -split "`r?`n"
+            $collecting = $false
+            $collected = [System.Collections.Generic.List[string]]::new()
+            foreach ($line in $lines) {
+              if ($line.Trim() -match '^##\s+') {
+                if ($collecting) { break }
+                $collecting = $true
+                continue
+              } elseif ($collecting) {
+                $collected.Add($line)
+              }
+            }
+            return ($collected -join "`n").Trim()
+          }
+
+          $notes = ""
+          $hasChangelog = 'false'
+          if (Test-Path -LiteralPath $changelogPath) {
+            $content = [System.IO.File]::ReadAllText((Resolve-Path $changelogPath).Path, [System.Text.Encoding]::UTF8)
+            $candidates = @($ver, $tag)
+            if ($ver.EndsWith(".0") -and (($ver.ToCharArray() | Where-Object { $_ -eq '.' }).Count -eq 2)) {
+              $candidates += $ver.Substring(0, $ver.Length - 2)
+            }
+            $notes = Extract-Section $content $candidates
+            if ([string]::IsNullOrWhiteSpace($notes)) {
+              $notes = Extract-FirstSection $content
+            }
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($notes)) {
+            $hasChangelog = 'true'
+          } else {
+            $notes = "Release $tag (``v$ver``)."
+          }
+
+          [System.IO.File]::WriteAllText((Join-Path $PWD $notesPath), "$notes`n", [System.Text.UTF8Encoding]::new($false))
+          "has_changelog=$hasChangelog" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Extracted $($notes.Length) chars of release notes for $tag (has_changelog=$hasChangelog)."
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+        with:
+          vs-version: "[18.0,)"
+
+      - name: Build
+        run: >
+          msbuild ${{ env.SOLUTION_FILE_PATH }}
+          /restore
+          /m
+          /p:Configuration=${{ env.BUILD_CONFIGURATION }}
+          /p:Platform=x64
+
+      - name: Verify & package Release ZIP + SHA-256
+        id: artifact
+        shell: pwsh
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asiPath = "EnhancedNativeTrainer/bin/Release/EnhancedNativeTrainer.asi"
+          if (-not (Test-Path -LiteralPath $asiPath)) {
+            throw "Error: Built EnhancedNativeTrainer.asi not found at $asiPath"
+          }
+
+          $staging = "release-staging"
+          if (Test-Path -LiteralPath $staging) {
+            Remove-Item -LiteralPath $staging -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path "$staging/Enhanced Native Trainer" -Force | Out-Null
+
+          Copy-Item -LiteralPath $asiPath -Destination $staging -Force
+          Copy-Item -LiteralPath "EnhancedNativeTrainer/Documents/ent-config.xml" -Destination "$staging/Enhanced Native Trainer" -Force
+          Copy-Item -LiteralPath "EnhancedNativeTrainer/Documents/previews" -Destination "$staging/Enhanced Native Trainer/previews" -Recurse -Force
+          Copy-Item -LiteralPath "LICENSE.md" -Destination $staging -Force
+          Copy-Item -LiteralPath "README.md" -Destination $staging -Force
+
+          $tag = $env:TAG
+          $zipName = "EnhancedNativeTrainer-$tag.zip"
+          $zipPath = Join-Path $PWD $zipName
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+
+          Compress-Archive `
+            -Path "$staging/*" `
+            -DestinationPath $zipPath `
+            -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaName = "$zipName.sha256"
+          $shaPath = Join-Path $PWD $shaName
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+
+          $sizeMb = [Math]::Round((Get-Item -LiteralPath $zipPath).Length / 1MB, 2)
+
+          $buildLines = @(
+            "",
+            "---",
+            "### Build Info",
+            "- **Project:** ``Enhanced Native Trainer`` (GTA V Legacy & Enhanced)",
+            "- **Tag / Version:** ``$tag`` (``$($env:VERSION_NAME)``)",
+            "- **Configuration:** ``Release | x64``",
+            "- **Package:** ``$zipName`` ($sizeMb MB)",
+            "- **SHA-256:** ``$hash``",
+            "- **License:** GNU GPLv2 (see ``LICENSE.md`` & ``README.md`` inside archive)"
+          )
+          $buildInfo = ($buildLines -join "`n") + "`n"
+          [System.IO.File]::AppendAllText((Join-Path $PWD "release_notes.md"), $buildInfo, [System.Text.UTF8Encoding]::new($false))
+
+          "zip_file=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha_file=$shaName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Packaged $zipName ($sizeMb MB) | SHA-256: $hash"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Enhanced Native Trainer ${{ steps.version.outputs.tag }}
+          body_path: release_notes.md
+          generate_release_notes: ${{ steps.changelog.outputs.has_changelog != 'true' }}
+          prerelease: ${{ steps.version.outputs.is_prerelease }}
+          files: |
+            ${{ steps.artifact.outputs.zip_file }}
+            ${{ steps.artifact.outputs.sha_file }}
